@@ -2,7 +2,7 @@
 
 [UniXNU](https://github.com/UniXNU/UniXNU) device repository for the **Motorola Moto G Stylus 5G (2024)**, codename
 `boston` (XT2419), Qualcomm **Snapdragon 7s Gen 2** (SM7435, platform `parrot` / `netrani`, 4× A78 + 4× A55,
-Adreno 710). The goal is to boot iOS / iPadOS through UEFI + DarwinBoot + XNU and get as much of the phone working as
+Adreno 710). The goal is to boot iOS (16.7.16, iPhone X image) through UEFI + DarwinBoot + XNU and get as much of the phone working as
 possible. That includes the Qualcomm parts (modem, Wi-Fi, audio, GPU) that MediaTek ports cannot reach.
 
 > Research project for an unlocked phone. Nothing here bypasses activation, carrier locks or Apple services.
@@ -19,7 +19,7 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Hardware inventory from Android (DTB, memory map, panel, touch, PMIC, UFS) | done, see [docs/boston-inventory.md](docs/boston-inventory.md) |
 | UEFI (Mu-Silicium `bostonPkg`, from `diziPkg`) booted with `fastboot boot` | **works** (2026-12-12), see [uefi-boston](https://github.com/rchen14b/uefi-boston) |
 | UniXNU menu → DarwinBoot → XNU entry → `arm_init`, VM, IOKit, AMFI | **works** with dizi's 2026-11-14 payload: stops at `Failed to mount root device`, as on dizi |
-| Our own payload (board config for boston), UFS root on `userdata` (LUN 4) | next |
+| Our own iOS 16 payload (XNU 8796, board config for boston), UFS root on `userdata` (LUN 4) | next |
 | Display, input, userspace | not started |
 
 What differs from dizi, to be measured on the phone first:
@@ -28,6 +28,23 @@ What differs from dizi, to be measured on the phone first:
   Whether Moto ABL accepts it through `fastboot boot` is the first test.
 - **Board.** Phone, not tablet: panel and resolution, touch controller, buttons, PMIC wiring, UFS LUN layout and memory
   map all come from boston's own device tree.
+
+## Target OS: iOS 16.7.16 (iPhone X), not iPadOS
+
+boston is a phone, so it runs the iPhone OS. iOS 17 and later need an A12 or newer, whose userland is arm64e and
+relies on pointer authentication. boston's Cortex-A78 / A55 cores don't implement PAC (`/proc/cpuinfo` lists no
+`paca` / `pacg`). The newest iPhone OS that runs on such CPUs is therefore **iOS 16.7.16 for the iPhone X**
+(`iPhone10,3/10,6`, build 20H392, XNU 8796). The Moto G Power 2026 port reached the home screen with that image.
+
+Plan:
+1. **Kernel to the root mount on iOS 16.** Use the XNU 8796 base series and the `ios-16.7.16-20H392` OS profile from the
+   G Power 2026 port. Port the three SM7435 SoC patches (platform power, SMP secondaries, virtual timer) from XNU 10063
+   to 8796.
+2. **UFS root.** Use ShengUfs (same UFS host as dizi, 0x1d84000) with the root on `userdata` (UFS LUN 4 on boston, LUN 0
+   on dizi), plus a Data seed with the iOS 16 fixes (keybag, `_UIStatusBarVisualProvider_Split1080`).
+3. **Display, input, userspace.** The GOP legacy display binder for 20H392, Goodix touch, and buttons through the PMIC.
+
+dizi's iPadOS-only pieces (its 10063 device patches) are ported only where boston needs them.
 
 ## Related work
 
