@@ -1,0 +1,153 @@
+boston: trace the non-boot cores' start-up (CPU_ON succeeds, but they never reach ArmCpu initCPU): markers and early exceptions in
+the last page of Motorola's ramoops region (PA 0xAE05F000), written while the MMU is off; USB `smptrace` reads them.
+
+--- a/osfmk/arm64/start.s	2026-12-12 22:48:39
++++ b/osfmk/arm64/start.s	2026-12-12 22:48:39
+@@ -145,6 +145,18 @@
+ 	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
+ 	add		x19, x19, EXT(ResetHandlerData)@pageoff
+ 	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
++	/*
++	 * boston SMP trace: each non-boot core marks its progress in the last page of Motorola's ramoops region (PA 0xAE05F000, 32 bytes
++	 * per core by MPIDR Aff1) while its MMU is off: +0 reset vector entered, +4 its cpu data found / start_cpu reached / not found,
++	 * +8.. an early exception (vector, ESR, ELR, FAR). Read with the USB terminal's `smptrace`. x17 keeps the slot until blr.
++	 */
++	ubfx	x16, x15, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0001
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17]
+ 	and		x0, x15, #0xFFFF					// SM7435: always retain Aff1 physical ID bits
+ 	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
+ 	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
+@@ -160,6 +172,9 @@
+ 	b.eq	Lskip_cpu_reset_handler				// Not found
+ 	b		Lcheck_cpu_data_entry	// loop
+ Lfound_cpu_data_entry:
++	movz	w16, #0x0002						// boston SMP trace: cpu data found
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #4]
+ 	adrp	x20, EXT(const_boot_args)@page
+ 	add		x20, x20, EXT(const_boot_args)@pageoff
+ 	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
+@@ -191,6 +206,9 @@
+ 
+ 	blr		x0
+ Lskip_cpu_reset_handler:
++	movz	w16, #0x00EE						// boston SMP trace: no cpu data (or a bad handler)
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #4]
+ 	b		.									// Hang if the handler is NULL or returns
+ 
+ 	.align 3
+@@ -231,21 +249,93 @@
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
++	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 1) */
++	mrs		x16, SCTLR_EL1
++	tbnz	x16, #0, 1f
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0010
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #8]
++	mrs		x16, ESR_EL1
++	str		w16, [x17, #12]
++	mrs		x16, ELR_EL1
++	str		x16, [x17, #16]
++	mrs		x16, FAR_EL1
++	str		x16, [x17, #24]
++1:
+ 	b		.
+ 	.align	7
+ 	b		.
+ 	.align	7
+ 	b		.
+ 	.align	7
++	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 3) */
++	mrs		x16, SCTLR_EL1
++	tbnz	x16, #0, 1f
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0030
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #8]
++	mrs		x16, ESR_EL1
++	str		w16, [x17, #12]
++	mrs		x16, ELR_EL1
++	str		x16, [x17, #16]
++	mrs		x16, FAR_EL1
++	str		x16, [x17, #24]
++1:
+ 	b		.
+ 	/* EL1 SP1 */
+ 	.align	7
++	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 2) */
++	mrs		x16, SCTLR_EL1
++	tbnz	x16, #0, 1f
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0020
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #8]
++	mrs		x16, ESR_EL1
++	str		w16, [x17, #12]
++	mrs		x16, ELR_EL1
++	str		x16, [x17, #16]
++	mrs		x16, FAR_EL1
++	str		x16, [x17, #24]
++1:
+ 	b		.
+ 	.align	7
+ 	b		.
+ 	.align	7
+ 	b		.
+ 	.align	7
++	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 4) */
++	mrs		x16, SCTLR_EL1
++	tbnz	x16, #0, 1f
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0040
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #8]
++	mrs		x16, ESR_EL1
++	str		w16, [x17, #12]
++	mrs		x16, ELR_EL1
++	str		x16, [x17, #16]
++	mrs		x16, FAR_EL1
++	str		x16, [x17, #24]
++1:
+ 	b		.
+ 	/* EL0 64 */
+ 	.align	7
+@@ -293,6 +383,14 @@
+ 
+ 	.align 2
+ start_cpu:
++	mrs		x16, MPIDR_EL1						// boston SMP trace: start_cpu reached (MMU still off)
++	ubfx	x16, x16, #8, #3
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	movz	w16, #0x0003
++	movk	w16, #0xB057, lsl #16
++	str		w16, [x17, #4]
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+ 	// This is done right away in reset vector for pre-KTRR devices
+ 	// Set low reset vector now that we are in the KTRR-free zone

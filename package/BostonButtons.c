@@ -742,3 +742,24 @@ boston_spmi_peek(uint16_t id, uint8_t reg, uint8_t *bytes, uint32_t count)
 	}
 	return spmi_read(&p, reg, bytes, count);
 }
+
+/* boston: map the PMIC arbiter for code that runs before the button thread (package/BostonInput.c boston_early_init). */
+bool boston_arbiter_map(void);
+
+bool
+boston_arbiter_map(void)
+{
+	uint32_t version;
+
+	if (!arb_core) {
+		arb_core = ml_io_map(ARB_CORE_PHYS, ARB_CORE_SIZE);
+		arb_cnfg = ml_io_map(ARB_CNFG_PHYS, ARB_CNFG_SIZE);
+		arb_observer = ml_io_map(ARB_OBSERVER_PHYS, ARB_OBSERVER_SIZE);
+	}
+	if (!arb_core || !arb_cnfg || !arb_observer) {
+		return false;
+	}
+	version = rd(arb_core + ARB_VERSION);
+	is_arb_v7 = (version >= ARB_VERSION_7);
+	return version >= ARB_VERSION_5 && version < 0x80000000u;
+}

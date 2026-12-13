@@ -32,8 +32,8 @@ void flush_dcache64(uint64_t addr, unsigned count, int phys);
 // ruan's EUD is "qcom,secure-eud-en": its registers are not touched (j716f wrote EUD_SW_ATTACH_DET).
 
 // The ruan-ramoops=1 console zone written by package/BootProgress.c (ZONE_BASE/ZONE_SIZE, same persistent_ram format).
-#define J716F_RAMOOPS_BASE            0x80D80000ULL
-#define J716F_RAMOOPS_SIZE            0x00080000ULL
+#define J716F_RAMOOPS_BASE            0xAE000000ULL   // boston: Motorola's ramoops (DT ramoops_mem), kept across warm resets
+#define J716F_RAMOOPS_SIZE            0x0005F000ULL   // the last page is the SMP trace
 #define J716F_RAMOOPS_SIG             0x43474244u  // "DBGC"
 #define J716F_RAMOOPS_HEAD            12u
 #define J716F_RAMOOPS_DATA            (J716F_RAMOOPS_SIZE - J716F_RAMOOPS_HEAD)

@@ -1,0 +1,33 @@
+boston: early init before IOKit (any reset returns to fastboot) and the kernel log mirrored into a RAM ring the next boot replays
+(package/BostonInput.c boston_early_init / boston_ramlog_putc). For crashes before the USB terminal starts (SMP bring-up).
+
+--- a/osfmk/kern/startup.c	2026-12-12 22:32:43
++++ b/osfmk/kern/startup.c	2026-12-12 22:32:43
+@@ -689,6 +689,14 @@
+ 	vm_kernel_addrhash_salt_ext = early_random();
+ 
+ #ifdef  IOKIT
++	{
++		/*
++		 * boston: before IOKit, and so before the secondary CPUs it starts: from here on any reset comes back in fastboot, and the
++		 * kernel log also goes to a RAM ring the next boot's USB terminal replays (package/BostonInput.c boston_early_init).
++		 */
++		extern void boston_early_init(void);
++		boston_early_init();
++	}
+ 	kernel_bootstrap_log("PE_init_iokit");
+ 	PE_init_iokit();
+ #endif
+--- a/bsd/kern/subr_log.c	2026-12-12 22:32:43
++++ b/bsd/kern/subr_log.c	2026-12-12 22:32:43
+@@ -569,6 +569,10 @@
+ void
+ log_putc_locked(struct msgbuf *mbp, char c)
+ {
++	extern void boston_ramlog_putc(char c);   /* boston: package/BostonInput.c; nothing until boston_early_init maps the ring */
++	if (mbp == msgbufp) {
++		boston_ramlog_putc(c);
++	}
+ 	mbp->msg_bufc[mbp->msg_bufx++] = c;
+ 	if (mbp->msg_bufx >= mbp->msg_size) {
+ 		mbp->msg_bufx = 0;

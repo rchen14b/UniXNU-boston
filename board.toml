@@ -275,10 +275,19 @@ panic_screen = false
 # mediaserverd crash-looped on the G Power 2026 (same root image): CMCapture _FigPreloadShaders -> ret (see UniXNU-vegas26 board.toml).
 text_fixups = ["dyld_shared_cache_arm64.09,6906eb8,0000805201000014,c0035fd601000014"]
 # Kept under 608 bytes: XNU 8796 reads boot_args.CommandLine[608].
-kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "v26-proctrace=1",
-  # boston-hb=5: a "boston hb" line every 5 s (package/UsbDebugCdc.cpp): uptime, processes, free memory, UFS counters. The USB
-  # terminal (ruan-usbdbg), its reboot command and the IONVRAM/AKSKernelServices resources are on by default (=0 turns each off).
-  "boston-hb=5",
+kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic",
+  # (-v draws nothing on boston's screen; a crash before the USB link is read back from the RAM log instead: `replay` after the
+  # phone comes back in fastboot, patches/xnu-8796/8796-boston-early-ramlog.patch.) All eight CPUs: smp=1 (ArmCpu starts the secondaries through PSCI) with dizi's IPI routing under the same hypervisor (SPIs and
+  # self-IPIs). NO cpus=8: on XNU 8796 it hangs before bsd_init (boston twice on 2026-12-12, and the G Power 2026 on 2026-12-11,
+  # whose smp=1 alone brings up cpus 1-7). patches/xnu-8796/sm7435-smp-secondary.patch + 8796-boston-clusters.patch,
+  # dts/boston.dts one cluster.
+  # SMP is OFF in the committed build (smp=0) until the secondaries come up (2026-12-12 night, see docs below): with smp=1 the
+  # cores get CPU_ON (PSCI 0) but never reach ArmCpu initCPU, and the boot resets ~70 s in. USB `smp` / `smptrace` show where.
+  "smp=0", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
+  # diag=1: ArmCpu's per-core rows in the USB terminal's `cpu` (start-up step, PSCI result, timer and IPI counts).
+  "diag=1",
+  # (Off for room: v26-proctrace=1, every exec/exit in the log; boston-hb=5, a heartbeat line every 5 s from package/UsbDebugCdc.cpp.
+  # The USB terminal (ruan-usbdbg), its reboot command and the IONVRAM/AKSKernelServices resources are on by default.)
   # The root: iOS 16.7.16 root image on userdata (UFS LUN 4); SM7435 UFS settings from the dizi port (stream 0x20 under Gunyah).
   "native-ufs-root=1", "native-ufs-allow-unverified=1", "native-ufs-lun=4", "native-ufs-partition=userdata",
   "native-ufs-stream=0x20", "native-ufs-smmu-reuse=1", "native-ufs-zero-copy=0",
@@ -358,7 +367,6 @@ last_lba = 0x1D2A7FA
 lba_bytes = 4096
 
 [os_overrides."ios-16.7.16-20H392".device_tree]
-# dizi's board DT with the CPU cluster types removed (one SMP cluster for XNU 8796). SMP itself is off for now: cpus=8 smp=1
-# reset the phone before the USB link came up (2026-12-12); bring it up again with early-boot visibility.
+# dizi's board DT with the CPU cluster types removed (one SMP cluster for XNU 8796).
 source = "device:dts/boston.dts"
 include_dirs = ["soc:dts"]

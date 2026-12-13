@@ -102,6 +102,10 @@ sm7435-virtual-timer-only.patch
 # boston: publish IONVRAM / AKSKernelServices for iOS 16 (unixnu-ionvram=1, unixnu-aksres=1)
 8796-boston-resources.patch
 8796-boston-usb-debug.patch
+# boston: early init before IOKit (resets return to fastboot) and the kernel log mirrored into a RAM ring (package/BostonInput.c)
+8796-boston-early-ramlog.patch
 # SMP (SM7435 patch from UniXNU-sm7435-common; applies to 8796 unchanged) and two clusters for XNU 8796
-# sm7435-smp-secondary.patch
-# 8796-boston-clusters.patch
+sm7435-smp-secondary.patch
+8796-boston-clusters.patch
+# boston: where the non-boot cores stop (markers at PA 0xAE05F000 while the MMU is off; USB `smptrace`)
+8796-boston-smp-trace.patch

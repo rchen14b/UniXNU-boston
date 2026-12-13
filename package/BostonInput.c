@@ -148,3 +148,103 @@ boston_input_init(void)
 	hakios_buttons_init();
 	boston_touch_init();
 }
+
+/*
+ * boston: early init and the RAM log (patches/xnu-8796/8796-boston-early-ramlog.patch calls boston_early_init() in
+ * kernel_bootstrap_thread just before PE_init_iokit, so before IOKit starts the secondary CPUs, and boston_ramlog_putc() for every
+ * character of the kernel log).
+ *   - Any reset from then on comes back in fastboot: the bootloader reboot reason (SDAM, BostonButtons.c) is set at every boot. A
+ *     crash, a watchdog reset or an iOS reboot no longer ends in the dead Android recovery. boston-reset-fastboot=0 turns it off.
+ *   - The kernel log also goes to a RAM ring outside everything XNU uses: Motorola's ramoops region (0xAE000000, 384 KiB, no-map in
+ *     the device tree and a hole in the UEFI memory map, kept across warm resets for Android's pstore), in the ruan port's ramoops
+ *     layout ("DBGC", next offset, bytes held, data). (The low-bank 0x80D80000 the ruan port used did not survive a reset.) Each boot appends after a
+ *     "boot_progress_init" marker and never clears it, so after a crash the next boot's USB terminal `replay` shows the crashed
+ *     boot's last lines.
+ */
+#define RAMLOG_PHYS     0xAE000000UL    /* Motorola's ramoops (DT ramoops_mem, no-map): kept across warm resets; 0x80D80000 was not */
+#define RAMLOG_SIZE     0x5F000UL       /* the last page (0xAE05F000) is the SMP trace (8796-boston-smp-trace.patch) */
+#define RAMLOG_SIG      0x43474244u     /* "DBGC" */
+#define RAMLOG_HEAD     12u
+#define RAMLOG_DATA     (RAMLOG_SIZE - RAMLOG_HEAD)
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool boston_arbiter_map(void);
+extern bool boston_set_bootloader_reason(void);
+
+static volatile uint32_t *ramlog;
+static volatile uint8_t *ramlog_ring;
+
+void boston_ramlog_putc(char c);
+void boston_early_init(void);
+
+/* Called under the kernel log's lock (log_putc_locked), so one writer at a time. */
+void
+boston_ramlog_putc(char c)
+{
+	volatile uint32_t *h = ramlog;
+	uint32_t at;
+
+	if (h == NULL) {
+		return;
+	}
+	at = h[1];
+	if (at >= RAMLOG_DATA) {
+		at = 0;
+	}
+	ramlog_ring[at] = (uint8_t)c;
+	h[1] = (at + 1 == RAMLOG_DATA) ? 0 : at + 1;
+	if (h[2] < RAMLOG_DATA) {
+		h[2] = h[2] + 1;
+	}
+}
+
+void
+boston_early_init(void)
+{
+	static int done;
+	uint32_t fastboot = 1;
+	vm_offset_t map;
+	bool armed = false;
+
+	if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) {
+		return;
+	}
+	map = ml_io_map(RAMLOG_PHYS, RAMLOG_SIZE);
+	if (map) {
+		volatile uint32_t *h = (volatile uint32_t *)map;
+
+		if (h[0] != RAMLOG_SIG || h[1] >= RAMLOG_DATA || h[2] > RAMLOG_DATA) {
+			h[1] = 0;
+			h[2] = 0;
+			h[0] = RAMLOG_SIG;
+		}
+		ramlog_ring = (volatile uint8_t *)(map + RAMLOG_HEAD);
+		__asm__ volatile ("dmb sy" ::: "memory");
+		ramlog = h;
+	}
+	{
+		/*
+		 * The SMP trace page (8796-boston-smp-trace.patch) survives resets: cleared before IOKit starts any core, but only by a
+		 * boot that starts them (smp=1), so a single-core boot after a crash still shows the crashed boot's markers.
+		 */
+		uint32_t smp = 0;
+		vm_offset_t trace = 0;
+
+		PE_parse_boot_argn("smp", &smp, sizeof(smp));
+		if (smp) {
+			trace = ml_io_map(RAMLOG_PHYS + RAMLOG_SIZE, 0x1000);
+		}
+		if (trace) {
+			for (unsigned i = 0; i < 0x1000 / 4; i++) {
+				((volatile uint32_t *)trace)[i] = 0;
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+	}
+	PE_parse_boot_argn("boston-reset-fastboot", &fastboot, sizeof(fastboot));
+	if (fastboot) {
+		armed = boston_arbiter_map() && boston_set_bootloader_reason();
+	}
+	printf("boot_progress_init boston: early init before IOKit; RAM log %s at %#lx; a reset now returns to fastboot: %s\n",
+	    map ? "on" : "NOT mapped", RAMLOG_PHYS, armed ? "yes" : "no");
+}

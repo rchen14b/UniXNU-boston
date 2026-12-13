@@ -24,6 +24,17 @@ extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import
 // boston: boston-hb=N logs one "boston hb" line every N seconds from the terminal thread: uptime, processes, free memory and
 // ShengUfs's counters (root window requests/MiB/ms), so the USB log tells slow I/O, a stuck userspace and memory exhaustion apart.
 extern "C" void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
+// ArmCpu's secondary start-up record (drivers/ArmCpu/ArmCpu.cpp), shown by USB `smp`: step 1 probed, 2 registered, 3 timebase, 4 PSCI
+// CPU_ON issued, 5 entered initCPU on the new core, 6 GIC redistributor ready, 7 running; psci = CPU_ON's return value.
+extern "C" volatile uint32_t armcpu_smp_requested __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_running __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_conduit __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_boot_mpidr __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_step[8] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_mpidr[8] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_seen_mpidr[8] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
+extern "C" volatile int32_t armcpu_smp_psci_rc[8] __attribute__((weak_import));
 extern "C" {
 extern unsigned int vm_page_free_count;
 extern int nprocs;
@@ -864,6 +875,34 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         for (unsigned i = 0; &armcpu_stats_row && i < 32 && armcpu_stats_row(i, row, sizeof(row)) != 0; i++) {
             snprintf(buf, sizeof(buf), "[usb] %s\r\n", row);
             s.reply.writeStr(buf);
+        }
+    } else if (strEq(raw, "smptrace")) {
+        // patches/xnu-8796/8796-boston-smp-trace.patch: 32 bytes per core at PA 0xAE05F000, written by the core with its MMU off.
+        static OSSharedPtr<IOMemoryMap> traceMap;
+        static uintptr_t trace = 0;
+        if (!trace) trace = mapRangeUncached(0xAE05F000ULL, 0x1000, traceMap);
+        if (!trace) {
+            s.reply.writeStr("[usb] SMPTRACE: cannot map 0xAE05F000\r\n");
+        } else {
+            for (unsigned i = 0; i < 8; i++) {
+                const volatile uint32_t *w = reinterpret_cast<const volatile uint32_t *>(trace + 32 * i);
+                snprintf(buf, sizeof(buf), "[usb] SMPTRACE: core %u entered %08x progress %08x exc %08x esr %08x elr %08x%08x far %08x%08x\r\n",
+                         i, w[0], w[1], w[2], w[3], w[5], w[4], w[7], w[6]);
+                s.reply.writeStr(buf);
+            }
+        }
+    } else if (strEq(raw, "smp")) {
+        if (&armcpu_smp_step && &armcpu_smp_psci_rc) {
+            snprintf(buf, sizeof(buf), "[usb] SMP: requested %u running %u conduit %u (1 smc, 2 hvc) boot mpidr %x\r\n",
+                     armcpu_smp_requested, armcpu_smp_running, armcpu_smp_conduit, armcpu_boot_mpidr);
+            s.reply.writeStr(buf);
+            for (unsigned i = 0; i < 8; i++) {
+                snprintf(buf, sizeof(buf), "[usb] SMP: cpu %u step %u psci %d fail %x mpidr %x seen %x\r\n", i, armcpu_smp_step[i],
+                         armcpu_smp_psci_rc[i], armcpu_smp_fail[i], armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i]);
+                s.reply.writeStr(buf);
+            }
+        } else {
+            s.reply.writeStr("[usb] SMP: ArmCpu record not linked\r\n");
         }
     } else if (strEq(raw, "panel120")) {
         // [0] 0x120 switched, 0x60 dry run ok, negative = refused step (docs/research/120hz/plan.md); [7]/[8] mHz before/after
