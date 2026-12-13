@@ -16,7 +16,7 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 
 | Stage | boston |
 | --- | --- |
-| Hardware inventory from Android (DTB, memory map, panel, touch, PMIC, UFS) | in progress |
+| Hardware inventory from Android (DTB, memory map, panel, touch, PMIC, UFS) | done, see [docs/boston-inventory.md](docs/boston-inventory.md) |
 | UEFI (Mu-Silicium `bostonPkg`, from `diziPkg`) booted with `fastboot boot` | not started |
 | UniXNU menu → DarwinBoot → XNU entry | not started |
 | Root filesystem, display, input, userspace | not started |
