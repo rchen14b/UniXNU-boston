@@ -46,3 +46,6 @@ firmware/wcn7850/*.bin
 *.key
 .env
 local.toml
+
+# Proprietary touch firmware (Motorola vendor partition): never committed; scripts/build-usb-debug.py embeds it when present.
+package/touch-firmware/

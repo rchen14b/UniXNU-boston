@@ -643,13 +643,14 @@ hakios_buttons_init(void)
 /*
  * boston: the one write, and only for "reboot to the boot loader" (package/UsbDebugCdc.cpp reboot.fastboot). Moto's boot loader takes
  * the reason from the PMK8350's SDAM 2 (device tree: reboot_reason { compatible = "qcom,reboot-reason"; nvmem-cells = restart@48 of
- * sdam@7100, bits 7:1 }), which Android's qcom-reboot-reason driver writes: 1 = bootloader. A PSCI reset without it comes back as a
- * normal boot (2026-12-12). SDAM is the PMIC's scratch memory, not a regulator: this changes one byte of it, bit 0 kept, read back,
+ * sdam@7100, bits 7:1 }), which Android's qcom-reboot-reason driver writes: 1 = recovery, 2 = bootloader, 3 = rtc (its reasons[]
+ * table). A PSCI reset without it comes back as a normal boot; with 1 (an earlier version here) the logo said "boot to
+ * recovery" and the phone died in recovery (2026-12-12). SDAM is the PMIC's scratch memory, not a regulator: this changes one byte of it, bit 0 kept, read back,
  * and only through a channel the arbiter says is ours to write.
  */
 static struct peripheral sdam = { .name = "the PMK8350's SDAM 2 (restart reason)", .id = 0x071 };     /* registers 0x7100 of slave 0 */
 #define SDAM_RESTART_REASON             0x48
-#define RESTART_REASON_BOOTLOADER       0x01
+#define RESTART_REASON_BOOTLOADER       0x02    /* qcom-reboot-reason: "recovery" 0x01, "bootloader" 0x02 */
 
 bool boston_set_bootloader_reason(void);
 
@@ -708,4 +709,36 @@ boston_set_bootloader_reason(void)
 	printf("boston reboot: SDAM 0x71%02x restart reason %#x -> %#x (%s)\n", SDAM_RESTART_REASON, before, after,
 	    problem ? problem : "written");
 	return problem == NULL && after == value;
+}
+
+/*
+ * boston: a read-only look at any PMIC peripheral for other board code (package/BostonTouch.c checks the touch AVDD regulator,
+ * pm6450_l28). id = slave << 8 | peripheral; reads `count` (1..8) registers from `reg`. Returns NULL or what went wrong.
+ */
+const char *boston_spmi_peek(uint16_t id, uint8_t reg, uint8_t *bytes, uint32_t count);
+
+const char *
+boston_spmi_peek(uint16_t id, uint8_t reg, uint8_t *bytes, uint32_t count)
+{
+	static struct peripheral p;
+
+	if (!arb_core || !arb_cnfg || !arb_observer) {
+		return "the PMIC arbiter is not mapped";
+	}
+	if (count == 0 || count > 8) {
+		return "bad count";
+	}
+	if (!p.found || p.id != id) {
+		uint32_t channels = rd(arb_core + ARB_FEATURES) & 0x7ff;
+
+		if (channels == 0 || channels > ARB_MAX_CHANNELS) {
+			channels = ARB_MAX_CHANNELS;
+		}
+		p = (struct peripheral){ .name = "a peripheral asked for by board code", .id = id };
+		find_channel(&p, channels);
+		if (!p.found) {
+			return "no channel";
+		}
+	}
+	return spmi_read(&p, reg, bytes, count);
 }
