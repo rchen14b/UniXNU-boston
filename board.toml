@@ -290,13 +290,14 @@ kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "v26-proct
   # Without it XNU had only its 256 MiB window (181 MB free with 4 KiB pages) and hung ~90 s into launchd (2026-12-12); with it
   # 1036080 pages (~4 GiB) are adopted and launchd reaches keybagd.
   "memory-outside=3",
-  # Display (GOP framebuffer behind IOMobileFramebufferLegacy, CPU copies) as on the G Power 2026 iOS 16 build; v26-disp=5 prints
-  # a "v26 disp" status line every 5 s.
+  # Display (GOP framebuffer behind IOMobileFramebufferLegacy, CPU copies) as on the G Power 2026 iOS 16 build (v26-disp=5 adds a
+  # "v26 disp" status line every 5 s).
   "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1",
   "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "vsync=60",
-  "fb-wc=1", "v26-disp=5",
-  # HID publisher (no boston key/touch source yet: the devices exist, no events).
-  "offline-hid-input=1", "offline-hid-home=1",
+  "fb-wc=1",
+  # HID publisher: the keys (package/BostonButtons.c) and, with sheng-touch-hid=1, the touch digitizer on the same device
+  # (package/BostonTouch.c, the GT9916); both reach it through package/BostonInput.c.
+  "offline-hid-input=1", "offline-hid-home=1", "sheng-touch-hid=1",
   # locationd crash-loops on its baseband GNSS client (G Power 2026, patches/xnu-8796/8796-v26-noexec.patch).
   "v26-noexec=locationd"]
 

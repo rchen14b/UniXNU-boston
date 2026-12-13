@@ -1128,7 +1128,23 @@ static void pollUsbEvents(TerminalSession &s) {
 // Returns only when BootReset refused (the reason is logged); the caller then reconnects.
 // The reply ring has been sent (the caller waits for it): drop the pull-up so the host closes the tty, then PSCI SYSTEM_RESET.
 // rebootKind 1: the reboot-reason cell already says "bootloader" (boot_reset_mark_bootloader, read back); 2 leaves it alone.
+// boston: a plain PSCI reset comes back as a normal boot (Android's side, 2026-12-12). The boot loader takes "bootloader" from the
+// IMEM restart reason (device tree qcom,msm-imem@146aa000 restart_reason@65c; Linux's msm-poweroff writes 0x77665500 there for
+// "reboot bootloader"; the PON node has no reboot-mode, so nothing goes to a PMIC). SoC SRAM, written before the reset.
+static void setBootloaderRestartReason() {
+    static OSSharedPtr<IOMemoryMap> imemMap;
+    const uintptr_t imem = mapRangeUncached(0x146aa000ULL, 0x1000, imemMap);
+    if (!imem) return;
+    *reinterpret_cast<volatile uint32_t *>(imem + 0x65c) = 0x77665500u;
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+extern "C" bool boston_set_bootloader_reason(void);   // package/BostonButtons.c: SDAM 0x7148, what Moto's boot loader reads
+
 __attribute__((noreturn)) static void executeWarmFastbootReboot(UsbHw &hw) {
+    setBootloaderRestartReason();
+    (void)boston_set_bootloader_reason();
+    IOSleep(20);   // the log line reaches the host
     hw.wr(DWC3_DCTL, hw.rd(DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
     IOSleep(100);
     __asm__ volatile("msr daifset, #3" ::: "memory");
@@ -1465,9 +1481,12 @@ extern "C" void usb_debug_draw_hud(void) {
     renderHudOverlay();
 }
 
+extern "C" void boston_input_init(void);   // package/BostonInput.c: the power and volume keys (BostonButtons.c)
+
 extern "C" void native_usb_debug_probe(void) {
     static int started = 0;
     if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+    boston_input_init();   // boston: the keys start here too (buttons=0 turns them off), whether or not the terminal runs
     unsigned enable = 1;   // boston: on unless ruan-usbdbg=0 (the 608-byte boot-arg line has no room for every switch)
     (void)PE_parse_boot_argn("ruan-usbdbg", &enable, sizeof(enable));
     if (!enable) return;
