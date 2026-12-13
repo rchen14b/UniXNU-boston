@@ -22,8 +22,9 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Root filesystem, display, input, userspace | not started |
 
 What differs from dizi, to be measured on the phone first:
-- **Bootloader.** Motorola ABL (MBM 3.0) boots a legacy single `boot_a` with a DTB appended to the kernel. dizi uses
-  Xiaomi's ABL with boot + vendor_boot.
+- **Bootloader.** Motorola ABL (MBM 3.0) instead of Xiaomi's. The stock image format is the same as dizi's (boot.img
+  header v4, DTB appended to the kernel, separate vendor_boot), so dizi's Mu-Silicium boot-image recipe should apply.
+  Whether Moto ABL accepts it through `fastboot boot` is the first test.
 - **Board.** Phone, not tablet: panel and resolution, touch controller, buttons, PMIC wiring, UFS LUN layout and memory
   map all come from boston's own device tree.
 
