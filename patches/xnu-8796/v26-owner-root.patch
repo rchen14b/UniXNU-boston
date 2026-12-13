@@ -1,0 +1,60 @@
+vegas26: turn on UniXNU's owner root path for the unverified UFS windows.
+
+The iPadOS OS volume mounts from userdata, then bsd_init panics with "rootvp not authenticated after
+mounting": the SHNGROOT image carries no Apple root hash and no owner-signed policy. The owner patches
+(offline-owner-root-binding-audit, offline-owner-systemos-mount, offline-owner-boot-manifest) are in the
+tree but their build switches require a verified block driver. This forces them on for vegas26:
+
+- bsd_init.c: XNU_OWNER_ROOT_AUDIT/TRUST, so a read-only root the block driver authorizes is accepted.
+- kern_exec.c: XNU_OWNER_CACHE_MOUNT/CACHE_STARTUP/UNION_SYSTEMOS/BOOT_MANIFEST, so the SystemOS volume
+  (8846FE78) is mounted as a read-only union over / before launchd, and /chosen/boot-manifest-hash is set.
+- IOKitBSDInit.cpp: XNU_OWNER_BOOT_MANIFEST, for native_owner_publish_boot_manifest.
+
+ShengUfs (drivers/ShengUfs, vegas26 fork) answers native_verified_block_root_authorized,
+native_verified_block_volume_device and native_verified_block_manifest_sha384 for volumes below its
+own windows only when the boot argument native-ufs-allow-unverified=1 is set; the digest is a
+placeholder (SHA-384 of a tag and the volume UUID), not an Apple or owner manifest digest.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1,4 +1,10 @@
+ #include <kern/boot_progress.h>
++/* vegas26: accept the mounted root when the UFS driver authorizes its device (owner root path).
++ * ShengUfs answers only with native-ufs-allow-unverified=1; without it the Apple check panics as before. */
++#undef XNU_OWNER_ROOT_AUDIT
++#define XNU_OWNER_ROOT_AUDIT 1
++#undef XNU_OWNER_ROOT_TRUST
++#define XNU_OWNER_ROOT_TRUST 1
+ /*
+  * Copyright (c) 2000-2021 Apple Inc. All rights reserved.
+  *
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1,4 +1,15 @@
+ #include <kern/boot_progress.h>
++/* vegas26: mount the SystemOS cryptex volume as a read-only union over / before launchd (dyld shared
++ * cache, libSystem) and publish an owner boot-manifest-hash for mount(8); the UFS driver answers the
++ * device and digest queries only with native-ufs-allow-unverified=1. */
++#undef XNU_OWNER_CACHE_MOUNT
++#define XNU_OWNER_CACHE_MOUNT 1
++#undef XNU_OWNER_CACHE_STARTUP
++#define XNU_OWNER_CACHE_STARTUP 1
++#undef XNU_OWNER_BOOT_MANIFEST
++#define XNU_OWNER_BOOT_MANIFEST 1
++#undef XNU_OWNER_UNION_SYSTEMOS
++#define XNU_OWNER_UNION_SYSTEMOS 1
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+--- a/iokit/bsddev/IOKitBSDInit.cpp
++++ b/iokit/bsddev/IOKitBSDInit.cpp
+@@ -25,6 +25,9 @@
+  *
+  * @APPLE_OSREFERENCE_LICENSE_HEADER_END@
+  */
++/* vegas26: native_owner_publish_boot_manifest for the owner SystemOS path (see kern_exec.c). */
++#undef XNU_OWNER_BOOT_MANIFEST
++#define XNU_OWNER_BOOT_MANIFEST 1
+ #include <IOKit/IOBSD.h>
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOService.h>

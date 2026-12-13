@@ -1,0 +1,26 @@
+boston (XNU 8796): two CPU clusters in the BCM2837 board config, as the G Power 2026 port needed on the same kernel. With one,
+XNU 8796 put the second cluster type at index 1 of a one-entry topology array. boston also presents its cores as one SMP
+cluster (dts/boston.dts deletes unixnu,cluster-type).
+
+diff --git a/pexpert/pexpert/arm64/board_config.h b/pexpert/pexpert/arm64/board_config.h
+index e043380..50ce6ae 100644
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -92,7 +92,7 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8 /* SM7435/Parrot has eight CPUs */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* boston: XNU 8796 numbers the E and P clusters 0 and 1 (G Power 2026 lesson) */
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+@@ -102,7 +102,7 @@
+ 
+ #define MAX_L2_CLINE                   7
+ #define MAX_CPUS                       32 /* limited by CPU copy window size and cpu checkin mask */
+-#define MAX_CPU_CLUSTERS               1
++#define MAX_CPU_CLUSTERS               2 /* boston: XNU 8796 numbers the E and P clusters 0 and 1 (G Power 2026 lesson) */
+ 
+ #define CORE_NCTRS                     2
+ 

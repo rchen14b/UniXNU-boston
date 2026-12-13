@@ -1,0 +1,38 @@
+vegas26 (iOS 16, 20H392): turn on the owner Data mount (XNU_OWNER_DATA_MOUNT) for the packed Data seed.
+
+load_init_program mounts the seed's Data volume (NativeRamBlock, CONFIG_XNU_NATIVE_RAM_BLOCK=y) read-write on
+/private/var before launchd; without it tzinit exits 30 (read-only file system) and launchd panics. The volume
+UUID is that of device_state/data-seed-20H392.dbr; the core build script only sets it with the verified-storage
+gates, so it is defined here. ml_static_mfree_prepare answers NativeRamBlock's weak import (keep the seed pages).
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10,6 +10,13 @@
+ #define XNU_OWNER_BOOT_MANIFEST 1
+ #undef XNU_OWNER_UNION_SYSTEMOS
+ #define XNU_OWNER_UNION_SYSTEMOS 1
++/* vegas26: mount the Data volume of the packed seed (NativeRamBlock, device_state/data-seed-20H392.dbr) read-write on
++ * /private/var before launchd. The UUID is the seed's own; a new seed needs this value changed. */
++#undef XNU_OWNER_DATA_MOUNT
++#define XNU_OWNER_DATA_MOUNT 1
++#ifndef XNU_OWNER_DATA_VOLUME_UUID
++#define XNU_OWNER_DATA_VOLUME_UUID "E444E001-2CA3-41F4-9B0C-917EB1573395"
++#endif
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -9160,3 +9167,14 @@
+ }
+ 
+ EXPERIMENT_FACTOR_PROC(_kern, libmalloc_experiments, CTLTYPE_QUAD | CTLFLAG_RW, 0, 0, &sysctl_libmalloc_experiments, "A", "");
++
++/*
++ * vegas26: NativeRamBlock weak-imports ml_static_mfree_prepare to give the loader's copy of the seed back to the VM
++ * (boot-payload-release=1). This kernel has no such function and the static link needs the symbol: keep the pages.
++ */
++bool ml_static_mfree_prepare(vm_offset_t, vm_size_t);
++bool
++ml_static_mfree_prepare(__unused vm_offset_t va, __unused vm_size_t size)
++{
++	return false;
++}

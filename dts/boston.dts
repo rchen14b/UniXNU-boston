@@ -1,0 +1,53 @@
+/dts-v1/;
+/include/ "sm7435.dtsi"
+
+/ {
+    model = "Xiaomi Redmi Pad Pro (dizi)";
+    compatible = "xiaomi,dizi", "qcom,sm7435", "qcom,parrot";
+
+    // UniXNU's ADT handoff takes one contiguous DRAM range. This is DDR
+    // region0 from the dizi bootloader FDT (Mu-Silicium Resources/DTBs/dizi.dts,
+    // ddr-regions/region0), the same layout sheng uses. DarwinBoot excludes the
+    // firmware-reserved holes inside it at boot.
+    memory@80000000 {
+        device_type = "memory";
+        reg = <0x0 0x80000000 0x0 0x80000000>;
+    };
+
+    // UEFI framebuffer, kept out of XNU's memory (as on ruan).
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        splash_region: splash_region@b8000000 {
+            reg = <0x0 0xb8000000 0x0 0x2b00000>;
+            label = "cont_splash_region";
+        };
+    };
+};
+
+// CPU topology for XNU: cluster 0 = 4x Cortex-A55 (E), cluster 1 = 4x Cortex-A78 (P).
+// Same values as the ruan (Redmi Pad Pro 5G) port, which runs all 8 cores.
+&cpu0 { unixnu,die-cluster-id = <0>; unixnu,cluster-core-id = <0>; };
+&cpu1 { unixnu,die-cluster-id = <0>; unixnu,cluster-core-id = <1>; };
+&cpu2 { unixnu,die-cluster-id = <0>; unixnu,cluster-core-id = <2>; };
+&cpu3 { unixnu,die-cluster-id = <0>; unixnu,cluster-core-id = <3>; };
+&cpu4 { unixnu,die-cluster-id = <1>; unixnu,cluster-core-id = <0>; };
+&cpu5 { unixnu,die-cluster-id = <1>; unixnu,cluster-core-id = <1>; };
+&cpu6 { unixnu,die-cluster-id = <1>; unixnu,cluster-core-id = <2>; };
+&cpu7 { unixnu,die-cluster-id = <1>; unixnu,cluster-core-id = <3>; };
+
+/*
+ * boston (Moto G Stylus 5G 2024, SM7435) on XNU 8796 (iOS 16): present the 4x A55 + 4x A78 as one SMP cluster. XNU 8796 with
+ * two cluster types took pset0's lock twice in its non-AMP scheduler on the G Power 2026 port; without
+ * unixnu,cluster-type every core is CLUSTER_TYPE_SMP in one cluster (with patches/xnu-8796/8796-boston-clusters.patch).
+ */
+&cpu0 { /delete-property/ unixnu,cluster-type; };
+&cpu1 { /delete-property/ unixnu,cluster-type; };
+&cpu2 { /delete-property/ unixnu,cluster-type; };
+&cpu3 { /delete-property/ unixnu,cluster-type; };
+&cpu4 { /delete-property/ unixnu,cluster-type; };
+&cpu5 { /delete-property/ unixnu,cluster-type; };
+&cpu6 { /delete-property/ unixnu,cluster-type; };
+&cpu7 { /delete-property/ unixnu,cluster-type; };

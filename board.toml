@@ -228,7 +228,7 @@ artwork-display-gamut = "sRGB"
 remove = ["payload.adt.owned_memory_outside_ranges", "payload.adt.owned_memory_outside_reserved"]
 
 [os_overrides."ios-16.7.16-20H392".components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "ShengUfs", "RamBlock", "XnuPrelink", "DarwinBoot"]
 
 [os_overrides."ios-16.7.16-20H392".kernel]
 config_fragments = ["arch:configs/common.config", "soc:configs/sm7435.config", "os:configs/ios.config"]
@@ -243,6 +243,11 @@ archives = [
   "build-software-aes-bindings-20H392.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
+  # The iOS root on UFS: ShengUfs (drivers/ShengUfs + patches/drivers/ShengUfs-dizi.patch + ShengUfs-boston-lun.patch) and the
+  # Data seed disk, both bound to the 20H392 IOStorageFamily's IOBlockStorageDevice (scripts/bind-ufs-20H392.py).
+  "component:ShengUfs",
+  "component:RamBlock",
+  "bind-ufs-20H392.py",
   # The live USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp), started at bsd_init with ruan-usbdbg=1.
   "build-usb-debug.py",
 ]
@@ -254,16 +259,27 @@ tool = "scripts/emit-prelink-20H392.py"
 
 [os_overrides."ios-16.7.16-20H392".payload]
 volume = "BOSTONESP"
+# Kernel, ADT, trust cache and the packed Data seed.
+size_mib = 64
 # No entry probe: its stage hooks are laid out for the 10063 baseline kernel (scripts/patch-xnu-entry-probe.py).
 panic_screen = false
 text_fixups = []
 # Kept under 608 bytes: XNU 8796 reads boot_args.CommandLine[608].
-kernel_args = ["-v", "serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "unixnu-ionvram=1", "unixnu-aksres=1", "ruan-usbdbg=1"]
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "v26-proctrace=1", "unixnu-ionvram=1", "unixnu-aksres=1", "ruan-usbdbg=1", "ruan-usbdbg-reboot=1",
+  # The root: iOS 16.7.16 root image on userdata (UFS LUN 4); SM7435 UFS settings from the dizi port (stream 0x20 under Gunyah).
+  "native-ufs-root=1", "native-ufs-allow-unverified=1", "native-ufs-lun=4", "native-ufs-partition=userdata",
+  "native-ufs-stream=0x20", "native-ufs-smmu-reuse=1", "native-ufs-zero-copy=0",
+  # Data: the packed seed on a RAM block, changed pages kept in a store window at the end of userdata. A new seed or a new
+  # store needs exactly ONE boot with data-reset=1 (remove it afterwards: G Power 2026 lesson).
+  "data-persist=2", "aks=1"]
 
 [os_overrides."ios-16.7.16-20H392".payload.adt]
 # As the G Power 2026 iOS 16 build (any stable mnemonic works; the OS profile supplies the iPhone X identity).
 chip_id = "0x72526"
-packed_data_ramdisk = false
+# OS volume of the iOS 16.7.16 root image on userdata (userdata-root.img from the G Power 2026 build, 2026-12-11).
+root_match_volume_uuid = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
+packed_data_ramdisk = true
+persistent_data = true
 
 [os_overrides."ios-16.7.16-20H392".adt.defaults.u32]
 sleep-disabled = 1
@@ -287,3 +303,21 @@ mac-address-bluetooth0 = "02b057000002"
 
 [os_overrides."ios-16.7.16-20H392".adt.chosen."manifest-properties".bytes]
 BNCH = "dc1bf042f64f35b49fee18a6c81a4d472aa482596efdf3abeb934321fed1b34256dd1a75efbd21abaa58779a3af31358"
+
+[os_overrides."ios-16.7.16-20H392".root]
+# SystemOS cryptex of 20H392 (087-86593-047.dmg); becomes XNU_OWNER_CACHE_VOLUME_UUID.
+systemos_volume_uuid = "96096B28-B6DC-4BC7-9D3A-2632A0FE53F1"
+
+[os_overrides."ios-16.7.16-20H392".userdata]
+# boston: userdata is GPT entry on UFS LUN 4 (sde31), 4 KiB blocks; first LBA from the stock gpt.bin, last from fastboot's
+# partition-size 0x1b4e6fb000. ShengUfs finds it by name (native-ufs-partition=userdata, native-ufs-lun=4).
+partition = "userdata"
+first_lba = 0x1DC100
+last_lba = 0x1D2A7FA
+lba_bytes = 4096
+
+[os_overrides."ios-16.7.16-20H392".device_tree]
+# dizi's board DT with the CPU cluster types removed (one SMP cluster for XNU 8796). SMP itself is off for now: cpus=8 smp=1
+# reset the phone before the USB link came up (2026-12-12); bring it up again with early-boot visibility.
+source = "device:dts/boston.dts"
+include_dirs = ["soc:dts"]
