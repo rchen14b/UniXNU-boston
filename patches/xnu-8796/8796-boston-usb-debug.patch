@@ -1,5 +1,5 @@
 boston: start the USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp, build/usb-debug/libUsbDebug.a through
-CONFIG_XNU_EXTRA_LD_ARCHIVES) at bsd_init; it stays off unless ruan-usbdbg=1.
+CONFIG_XNU_EXTRA_LD_ARCHIVES) at bsd_init; on unless ruan-usbdbg=0 (package/UsbDebugCdc.cpp native_usb_debug_probe).
 
 diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
 index 11baab2..2b15508 100644

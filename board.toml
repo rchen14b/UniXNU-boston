@@ -225,13 +225,13 @@ artwork-display-gamut = "sRGB"
 # --os ios-16.7.16-20H392. Stage 1 = the kernel to the root mount on one CPU; storage, display and input come back later.
 # The XNU 8796 base series, the 20H392 binders and the ADT values come from the Moto G Power 2026 port (UniXNU-vegas26).
 [os_overrides."ios-16.7.16-20H392"]
-remove = ["payload.adt.owned_memory_outside_ranges", "payload.adt.owned_memory_outside_reserved"]
 
 [os_overrides."ios-16.7.16-20H392".components]
-include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "ShengUfs", "RamBlock", "XnuPrelink", "DarwinBoot"]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "ShengUfs", "RamBlock", "GopFramebuffer", "AppleKeyStoreState", "XnuPrelink",
+           "DarwinBoot"]
 
 [os_overrides."ios-16.7.16-20H392".kernel]
-config_fragments = ["arch:configs/common.config", "soc:configs/sm7435.config", "os:configs/ios.config"]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm7435.config", "os:configs/ios.config", "device:configs/ios16.config"]
 patch_series = ["device:patches/xnu-8796/series"]
 archives = [
   "build-corecrypto-14.py",
@@ -248,6 +248,15 @@ archives = [
   "component:ShengUfs",
   "component:RamBlock",
   "bind-ufs-20H392.py",
+  # The AppleKeyStore stand-in for keybagd / init_data_protection / usermanagerd (no SEP): package/KeyStoreProbe.cpp + UniXNU
+  # AppleKeyStoreState, started by patches/xnu-8796/v26-keystore-probe.patch with aks=1 offline-key-events=1.
+  "component:AppleKeyStoreState",
+  "build-keystore-probe.py",
+  # The GOP display and the HID publisher bound to the 20H392 IOMobileFramebufferLegacy / IOHIDDevice (from the G Power 2026
+  # port: scripts/build-gop-legacy-display-20H392.py, package/LegacyDisplayProbe.cpp, NativeHidInput.cpp, HidInputProbe.cpp,
+  # gopfb-*.patch, gopfb8796-*.patch); CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y in configs/ios16.config. Frames are copied by the CPU.
+  # dizi's iPadOS (10063) versions of those files, with its Adreno direct scanout, are kept in package/dizi-ipados/.
+  "build-gop-legacy-display-20H392.py",
   # The live USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp), started at bsd_init with ruan-usbdbg=1.
   "build-usb-debug.py",
 ]
@@ -263,15 +272,33 @@ volume = "BOSTONESP"
 size_mib = 64
 # No entry probe: its stage hooks are laid out for the 10063 baseline kernel (scripts/patch-xnu-entry-probe.py).
 panic_screen = false
-text_fixups = []
+# mediaserverd crash-looped on the G Power 2026 (same root image): CMCapture _FigPreloadShaders -> ret (see UniXNU-vegas26 board.toml).
+text_fixups = ["dyld_shared_cache_arm64.09,6906eb8,0000805201000014,c0035fd601000014"]
 # Kept under 608 bytes: XNU 8796 reads boot_args.CommandLine[608].
-kernel_args = ["-v", "serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "v26-proctrace=1", "unixnu-ionvram=1", "unixnu-aksres=1", "ruan-usbdbg=1", "ruan-usbdbg-reboot=1",
+kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "v26-proctrace=1",
+  # boston-hb=5: a "boston hb" line every 5 s (package/UsbDebugCdc.cpp): uptime, processes, free memory, UFS counters. The USB
+  # terminal (ruan-usbdbg), its reboot command and the IONVRAM/AKSKernelServices resources are on by default (=0 turns each off).
+  "boston-hb=5",
   # The root: iOS 16.7.16 root image on userdata (UFS LUN 4); SM7435 UFS settings from the dizi port (stream 0x20 under Gunyah).
   "native-ufs-root=1", "native-ufs-allow-unverified=1", "native-ufs-lun=4", "native-ufs-partition=userdata",
   "native-ufs-stream=0x20", "native-ufs-smmu-reuse=1", "native-ufs-zero-copy=0",
   # Data: the packed seed on a RAM block, changed pages kept in a store window at the end of userdata. A new seed or a new
-  # store needs exactly ONE boot with data-reset=1 (remove it afterwards: G Power 2026 lesson).
-  "data-persist=2", "aks=1"]
+  # store needs exactly ONE boot with data-reset=1 (remove it afterwards: G Power 2026 lesson). aks=1 offline-key-events=1 start
+  # the AppleKeyStore stand-in (keybagd rebooted the phone without it, 2026-12-12).
+  "data-persist=2", "aks=1", "offline-key-events=1",
+  # The DRAM above the window becomes VM memory (patches/xnu-8796/8796-v26-memory-outside.patch, owned_memory_outside_* below).
+  # Without it XNU had only its 256 MiB window (181 MB free with 4 KiB pages) and hung ~90 s into launchd (2026-12-12); with it
+  # 1036080 pages (~4 GiB) are adopted and launchd reaches keybagd.
+  "memory-outside=3",
+  # Display (GOP framebuffer behind IOMobileFramebufferLegacy, CPU copies) as on the G Power 2026 iOS 16 build; v26-disp=5 prints
+  # a "v26 disp" status line every 5 s.
+  "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1",
+  "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "vsync=60",
+  "fb-wc=1", "v26-disp=5",
+  # HID publisher (no boston key/touch source yet: the devices exist, no events).
+  "offline-hid-input=1", "offline-hid-home=1",
+  # locationd crash-loops on its baseband GNSS client (G Power 2026, patches/xnu-8796/8796-v26-noexec.patch).
+  "v26-noexec=locationd"]
 
 [os_overrides."ios-16.7.16-20H392".payload.adt]
 # As the G Power 2026 iOS 16 build (any stable mnemonic works; the OS profile supplies the iPhone X identity).
@@ -280,6 +307,19 @@ chip_id = "0x72526"
 root_match_volume_uuid = "DADD93F8-DBBF-4B17-A1DF-0F11E64172F7"
 packed_data_ramdisk = true
 persistent_data = true
+# 768 MiB window. DarwinBoot takes the first free run that fits: the 512 MiB "Kernel Window" run at 0xC0000000 and the
+# 0x800000000-0x830000000 run are too small for it (the kernel's 2 MiB offset), so it lands in the 0x840000000 bank. From there
+# memory-outside=3 reaches the 4 GiB above it (it never reaches the 0x8 bank from a window below 4 GiB).
+owned_memory_size = "0x30000000"
+# DarwinBoot lists the 16 largest free runs outside the window in /chosen/darwinboot-memory-outside.
+owned_memory_outside_ranges = 16
+# Never adopted, whatever the UEFI map says. boston's /memory banks (live DTB, device_info/boston.dts) are 0x800000000-0x83FC00000,
+# 0x840000000-0x8BB300000, 0x8BB900000-0x8BD700000 and 0x8C0000000-0x980000000; the gaps between them are firmware carve-outs:
+#   0x80000000+2 GiB    the low bank (hypervisor, PIL, TZ, UEFI, the GOP scanout at 0xB8000000 and the payload), as on dizi
+#   0x83FC00000+4M      not HLOS memory
+#   0x8BB300000+6M      not HLOS memory
+#   0x8BD700000+41M     not HLOS memory, up to the 0x8C0000000 bank
+owned_memory_outside_reserved = ["0x80000000:0x80000000", "0x83FC00000:0x400000", "0x8BB300000:0x600000", "0x8BD700000:0x2900000"]
 
 [os_overrides."ios-16.7.16-20H392".adt.defaults.u32]
 sleep-disabled = 1

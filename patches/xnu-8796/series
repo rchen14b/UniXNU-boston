@@ -78,6 +78,14 @@ v26-sleep-hook-stub.patch
 v26-owner-root.patch
 v26-proc-trace.patch
 8796-v26-owner-data.patch
+# The AppleKeyStore stand-in (package/KeyStoreProbe.cpp + UniXNU AppleKeyStoreState) started before launchd; without it keybagd
+# reboots the phone (boston 2026-12-12, as on the G Power 2026). Needs aks=1 offline-key-events=1.
+v26-keystore-probe.patch
+# DRAM outside DarwinBoot's window becomes VM memory (dizi's dizi-memory-outside.patch as ported to 8796 by vegas26; opt-in with
+# memory-outside=N), its "vegas26 outside:" trace line, and the twig-aligned reach limits.
+8796-v26-memory-outside.patch
+v26-memory-outside-trace.patch
+v26-memory-outside-align.patch
 v26-proc-inspect.patch
 v26-crash-report.patch
 8796-v26-rt-normal-nc.patch

@@ -1,0 +1,19 @@
+vegas26 (20H392 only, applied by scripts/build-gop-legacy-display-20H392.py after the gopfb-*.patch set): the 20H392
+IOMobileFramebufferLegacy declares supportedFrameInfo (slot 212) with three arguments. Its only caller (the selector-74 user-client
+method at 0xfffffff004bfec14) passes the selector argument, the address of a 32-bit count it then copies to the scalar output, and
+the caller's key buffer; there is no mask. The key buffer's size is not fixed by that caller, so it is left untouched.
+
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -979,9 +979,9 @@
+     }
+     // Selector 74 enumerates optional frame-info trace keys, not display
+     // modes. This backend implements no trace-key subscription contract.
+-    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key,uint32_t *mask) override {
+-        if(!count || !key || !mask)return kIOReturnBadArgument;
+-        *count=0;*mask=0;bzero(key,64);return kIOReturnUnsupported;
++    IOReturn supportedFrameInfo(uint32_t,uint32_t *count,char *key) override {
++        if(!count || !key)return kIOReturnBadArgument;
++        *count=0;return kIOReturnUnsupported;
+     }
+     IOReturn newUserClient(task_t task,void *security,UInt32 type,IOUserClient **client) override {

@@ -1,0 +1,20 @@
+vegas26: twig-align the memory-outside reach limits inward. With the window at 0xa007c000-0xbe07c000 the above-side span came
+out 1.5 MiB wider than 4 GiB after rounding (trace: low be07c000 high 1be200000, exit 3) and nothing was adopted.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -444,8 +444,12 @@
+ 	pmap_paddr_t low = ~(pmap_paddr_t)0, high = 0;
+ 	const pmap_paddr_t win_base = gPhysBase, win_end = gPhysBase + real_phys_size;
+ 	/* [0] below the window, [1] above it: the addresses each side may use. */
+-	const pmap_paddr_t side_lo[2] = { (win_base > ARM_VM_OUTSIDE_REACH) ? win_base - ARM_VM_OUTSIDE_REACH : 0, win_end };
+-	const pmap_paddr_t side_hi[2] = { win_base, win_end + ARM_VM_OUTSIDE_REACH };
++	/* vegas26: the reach limits are twig-aligned inward. DarwinBoot's window need not be (vegas26: 0xa007c000-0xbe07c000), and
++	 * the span below rounds its ends out to twigs, which pushed a run clipped at win_end + 4 GiB 1.5 MiB past the reach: the
++	 * whole side was then dropped ("span too wide"). */
++	const pmap_paddr_t side_lo[2] = { (win_base > ARM_VM_OUTSIDE_REACH) ?
++	    ((win_base - ARM_VM_OUTSIDE_REACH + ARM_TT_TWIG_OFFMASK) & ~(pmap_paddr_t)ARM_TT_TWIG_OFFMASK) : 0, win_end };
++	const pmap_paddr_t side_hi[2] = { win_base, (win_end + ARM_VM_OUTSIDE_REACH) & ~(pmap_paddr_t)ARM_TT_TWIG_OFFMASK };
+ 	unsigned int side;
+ 
+ 	PE_parse_boot_argn("memory-outside", &wanted, sizeof(wanted));

@@ -16,4 +16,6 @@ CONFIG_XNU_BUILD_ARCHIVES=y
 # Stage 2: the iOS root on UFS (ShengUfs, LUN 4) and the Data seed disk (RamBlock).
 CONFIG_XNU_NATIVE_UFS=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/usb-debug/libUsbDebug.a"
+# The AppleKeyStore stand-in (scripts/build-keystore-probe.py, started by patches/xnu-8796/v26-keystore-probe.patch) and the USB
+# debug terminal (scripts/build-usb-debug.py, started by patches/xnu-8796/8796-boston-usb-debug.patch).
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/keystore-probe/libKeyStoreProbe.a {tree}/build/usb-debug/libUsbDebug.a"

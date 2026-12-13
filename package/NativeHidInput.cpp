@@ -211,7 +211,9 @@ class NativeHidInput : public IOHIDDevice {
     }
     static IOReturn buttonsAction(OSObject *owner,void *mask,void *,void *,void *) {
         NativeHidInput *self=OSDynamicCast(NativeHidInput,owner);if(!self)return kIOReturnSuccess;
-        self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xe);
+        // vegas26: bit 0 (Menu/Home) comes from a hardware key as well (package/UsbLink.cpp maps the Power key to it), so the
+        // mask keeps all four bits; dizi's 0xe left Home to the timed test press only.
+        self->buttons=static_cast<uint8_t>(uintptr_t(mask)&0xf);
         if(!self->hasEventDriverCached())return kIOReturnSuccess;
         unsigned char report[]={2,static_cast<unsigned char>((self->down?1:0)|self->buttons)};
         IOBufferMemoryDescriptor *buffer=IOBufferMemoryDescriptor::withBytes(report,sizeof(report),kIODirectionNone);

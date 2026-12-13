@@ -1,0 +1,72 @@
+vegas26: log what the memory-outside selection saw (window, listed runs, side, span, exit reason) next to its
+"memory outside the span" line, so the USB log shows why pages were or were not adopted.
+
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -429,6 +429,10 @@
+  * memory-outside-floor=ADDR adopts only what lies at or above ADDR.
+  */
+ #define ARM_VM_OUTSIDE_REACH ((pmap_paddr_t)4 << 30)
++/* vegas26: what the selection below saw, printed by ml_adopt_outside_memory: [0] window base [1] window end [2] memory-outside
++ * [3] table bytes [4] side [5] bytes below [6] bytes above [7] runs kept [8] low [9] high [10] exit (1 no table, 2 no run, 3 span
++ * too wide, 4 taken) [11] kept bytes, then the first 6 listed (base, end) pairs. */
++uint64_t v26_outside_dbg[24];
+ static void
+ arm_vm_outside_init(void)
+ {
+@@ -448,7 +452,13 @@
+ 	PE_parse_boot_argn("memory-outside-floor", &floor, sizeof(floor));
+ 	if (!wanted || SecureDTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+ 	    SecureDTGetProperty(chosen, "darwinboot-memory-outside", (void const **)&pairs, &pairs_size) != kSuccess) {
++		v26_outside_dbg[0] = win_base; v26_outside_dbg[1] = win_end; v26_outside_dbg[2] = wanted; v26_outside_dbg[10] = 1;
+ 		return;
++	}
++	v26_outside_dbg[0] = win_base; v26_outside_dbg[1] = win_end; v26_outside_dbg[2] = wanted; v26_outside_dbg[3] = pairs_size;
++	for (unsigned int i = 0; i < 6 && arm_vm_outside_pair(pairs, pairs_size, i, &base, &end); i++) {
++		v26_outside_dbg[12 + 2 * i] = base;
++		v26_outside_dbg[13 + 2 * i] = end;
+ 	}
+ 	if (SecureDTGetProperty(chosen, "darwinboot-memory-outside-kept", (void const **)&reserved, &reserved_size) != kSuccess) {
+ 		reserved = NULL;
+@@ -471,7 +481,10 @@
+ 			arm_vm_outside_add(base, end, reserved, reserved_size, 0);
+ 		}
+ 	}
++	v26_outside_dbg[4] = side; v26_outside_dbg[5] = bytes[0]; v26_outside_dbg[6] = bytes[1]; v26_outside_dbg[7] = arm_vm_outside_count;
++	v26_outside_dbg[11] = reserved_size;
+ 	if (arm_vm_outside_count == 0) {
++		v26_outside_dbg[10] = 2;
+ 		return;
+ 	}
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+@@ -481,10 +494,13 @@
+ 	/* Twig-aligned, but never into the window: its aperture entry would shadow the window's in the PTOV table. */
+ 	low = MAX(low & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK), side ? win_end : 0);
+ 	high = MIN((high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK), side ? ~(pmap_paddr_t)0 : win_base);
++	v26_outside_dbg[8] = low; v26_outside_dbg[9] = high;
+ 	if (high <= low || high - low > ARM_VM_OUTSIDE_REACH) {
++		v26_outside_dbg[10] = 3;
+ 		arm_vm_outside_count = 0;
+ 		return;
+ 	}
++	v26_outside_dbg[10] = 4;
+ 	arm_vm_outside_base = low;
+ 	arm_vm_outside_end = high;
+ }
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1976,6 +1976,14 @@
+ 	ml_outside_memory_pages = adopted;
+ 	ml_outside_memory_refused = refused;
+ 	printf("memory outside the span: %u pages adopted, %u refused\n", adopted, refused);
++	{
++		extern uint64_t v26_outside_dbg[24];
++		const uint64_t *g = v26_outside_dbg;
++		printf("vegas26 outside: window %llx-%llx wanted %llu table %llu side %llu below %llx above %llx runs %llu low %llx high %llx "
++		    "exit %llu kept %llu\n", g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11]);
++		printf("vegas26 outside: listed %llx-%llx %llx-%llx %llx-%llx %llx-%llx %llx-%llx %llx-%llx\n", g[12], g[13], g[14], g[15],
++		    g[16], g[17], g[18], g[19], g[20], g[21], g[22], g[23]);
++	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, ml_adopt_outside_memory);
+ 

@@ -21,6 +21,13 @@ extern "C" volatile uint32_t ruan_screen_off __attribute__((weak_import)), ruan_
     ruan_screen_changes __attribute__((weak_import));
 extern "C" unsigned armcpu_stats_row(unsigned, char *, unsigned) __attribute__((weak_import));   // ArmCpu.cpp, USB `cpu` (per-core rows need diag=1)   // RuanCpuFreq.c, USB `cpufreq`
 extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));   // NativeLegacyDisplay direct-scanout counters
+// boston: boston-hb=N logs one "boston hb" line every N seconds from the terminal thread: uptime, processes, free memory and
+// ShengUfs's counters (root window requests/MiB/ms), so the USB log tells slow I/O, a stuck userspace and memory exhaustion apart.
+extern "C" void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
+extern "C" {
+extern unsigned int vm_page_free_count;
+extern int nprocs;
+}
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <string.h>
@@ -543,7 +550,7 @@ static void replayRamoops(TerminalSession &s, bool currentBootOnly) {
     s.reply.writeStr("\r\n[usb] === ruan ramoops replay end ===\r\n");
 }
 
-static unsigned gRebootAllowed = 0;   // ruan-usbdbg-reboot=1
+static unsigned gRebootAllowed = 1;   // boston: on unless ruan-usbdbg-reboot=0
 
 #include "UsbDebugGpu.h"   // ruan: the gpu command (gpu-dev stage S1)
 
@@ -1345,11 +1352,25 @@ static void usbDebugThread(void *arg, int waitResult) {
     uint64_t bootTick = nowMs();
     uint64_t hudTick  = 0;
     unsigned replugs  = 0;
+    unsigned hbSeconds = 0;
+    uint64_t hbTick = 0;
+    (void)PE_parse_boot_argn("boston-hb", &hbSeconds, sizeof(hbSeconds));
+    if (hbSeconds > 600) hbSeconds = 600;
 
     for (;;) {
         pollUsbEvents(*s);
 
         const uint64_t now = nowMs();
+        if (hbSeconds && now >= hbTick) {
+            if (hbTick) {
+                char ufs[320];
+                ufs[0] = 0;
+                if (&native_ufs_stats_text) native_ufs_stats_text(ufs, sizeof(ufs));
+                IOLog("boston hb %llus procs=%d free=%lluM %s\n", (unsigned long long)(now / 1000ULL), nprocs,
+                      (unsigned long long)(((uint64_t)vm_page_free_count * PAGE_SIZE) >> 20), ufs);
+            }
+            hbTick = now + 1000ULL * hbSeconds;
+        }
         if (now >= hudTick) {
             hudTick = now + 250ULL;
             const uint32_t dsts = s->hw.rd(DWC3_DSTS);
@@ -1447,7 +1468,7 @@ extern "C" void usb_debug_draw_hud(void) {
 extern "C" void native_usb_debug_probe(void) {
     static int started = 0;
     if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
-    unsigned enable = 0;
+    unsigned enable = 1;   // boston: on unless ruan-usbdbg=0 (the 608-byte boot-arg line has no room for every switch)
     (void)PE_parse_boot_argn("ruan-usbdbg", &enable, sizeof(enable));
     if (!enable) return;
     strlcpy(ruan_usb_short, "usb: starting", sizeof(ruan_usb_short));
@@ -1455,4 +1476,37 @@ extern "C" void native_usb_debug_probe(void) {
     if (kernel_thread_start(usbDebugThread, nullptr, &th) == KERN_SUCCESS && th) {
         thread_deallocate(th);
     }
+}
+
+// boston: the touch interface package/NativeHidInput.cpp reads (the G Power 2026 port's UsbLink.cpp and dizi's touch driver provide
+// the same one). No boston touch driver yet: native_touch_count stays 0 and nothing calls the sink, so the HID digitizer exists
+// but reports nothing. A touch driver fills ids/xs/ys/count, bumps native_touch_seq and calls boston_touch_sink(boston_touch_context).
+extern "C" {
+volatile uint32_t native_touch_seq = 0, native_touch_count = 0, native_touch_hid_reports = 0;
+volatile int native_touch_xs[12] = {}, native_touch_ys[12] = {}, native_touch_ids[12] = {};
+void (*volatile boston_touch_sink)(void *) = nullptr;
+void *volatile boston_touch_context = nullptr;
+void native_touch_set_sink(void (*sink)(void *), void *context) {
+    boston_touch_sink = nullptr;
+    __asm__ volatile("dmb ish" ::: "memory");
+    boston_touch_context = context;
+    __asm__ volatile("dmb ish" ::: "memory");
+    boston_touch_sink = sink;
+    IOLog("boston touch: HID digitizer %s\n", sink ? "registered" : "gone");
+}
+}
+
+// boston: the button interface package/NativeHidInput.cpp registers with (report 2 bits: Menu/Home, volume up/down). No boston key
+// driver yet (power and volume keys sit behind the PMIC): a key driver calls boston_buttons_sink(boston_buttons_context, mask).
+extern "C" {
+void (*volatile boston_buttons_sink)(void *, uint32_t) = nullptr;
+void *volatile boston_buttons_context = nullptr;
+void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
+    boston_buttons_sink = nullptr;
+    __asm__ volatile("dmb ish" ::: "memory");
+    boston_buttons_context = context;
+    __asm__ volatile("dmb ish" ::: "memory");
+    boston_buttons_sink = sink;
+    IOLog("boston buttons: HID consumer keys %s\n", sink ? "registered" : "gone");
+}
 }
