@@ -1,0 +1,25 @@
+name: Hardware finding
+description: A measured fact about boston's hardware (register, GPIO, panel, PMIC, memory region, DT node).
+labels: [hardware]
+body:
+  - type: input
+    id: area
+    attributes:
+      label: Area
+      placeholder: "display panel, touch, PMIC buttons, UFS, memory map, USB, ..."
+    validations:
+      required: true
+  - type: textarea
+    id: finding
+    attributes:
+      label: Finding
+      description: Addresses, values, node names.
+    validations:
+      required: true
+  - type: textarea
+    id: source
+    attributes:
+      label: How it was measured
+      description: Android sysfs, /proc/iomem, stock DTB node, stock kernel module, XNU probe, ...
+    validations:
+      required: true

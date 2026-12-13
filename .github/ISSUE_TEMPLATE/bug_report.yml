@@ -1,0 +1,46 @@
+name: Bug report
+description: A boot failure, crash or wrong behaviour you can reproduce on a Moto G Stylus 5G (2024).
+labels: [bug]
+body:
+  - type: input
+    id: commit
+    attributes:
+      label: UniXNU-boston commit and UniXNU core commit
+      placeholder: "boston abc1234, core def5678"
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: Stock firmware build on the phone
+      placeholder: "U2UB34.44-57-3"
+  - type: dropdown
+    id: stage
+    attributes:
+      label: How far did it get?
+      options:
+        - UEFI did not start (black screen / back to fastboot)
+        - UEFI / UniXNU menu
+        - DarwinBoot hand-off
+        - XNU early boot (probe text, panic screen)
+        - Apple logo
+        - Lock screen / home screen
+        - Something else (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: args
+    attributes:
+      label: Boot args and changes from main
+      render: text
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screen photo or log
+      description: Drag images or attach logs. Remove serial numbers, IMEIs and MAC addresses first.
