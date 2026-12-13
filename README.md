@@ -9,7 +9,7 @@ possible. That includes the Qualcomm parts (modem, Wi-Fi, audio, GPU) that Media
 
 ## Status
 
-**Just started (2026-12-12).** The repository starts from the **dizi** port (Xiaomi Redmi Pad Pro). It runs the same
+**Started 2026-12-12; XNU already runs on boston up to the root mount.** The repository starts from the **dizi** port (Xiaomi Redmi Pad Pro). It runs the same
 SM7435 SoC and already reaches the iPadOS lock screen and home screen with UFS root, display, touch, buttons, 8 cores
 and a backlight service. Its status and boot notes are kept in [docs/dizi-base.md](docs/dizi-base.md). Nothing in
 `board.toml` has been adapted to boston yet.
@@ -17,9 +17,10 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Stage | boston |
 | --- | --- |
 | Hardware inventory from Android (DTB, memory map, panel, touch, PMIC, UFS) | done, see [docs/boston-inventory.md](docs/boston-inventory.md) |
-| UEFI (Mu-Silicium `bostonPkg`, from `diziPkg`) booted with `fastboot boot` | not started |
-| UniXNU menu → DarwinBoot → XNU entry | not started |
-| Root filesystem, display, input, userspace | not started |
+| UEFI (Mu-Silicium `bostonPkg`, from `diziPkg`) booted with `fastboot boot` | **works** (2026-12-12), see [uefi-boston](https://github.com/rchen14b/uefi-boston) |
+| UniXNU menu → DarwinBoot → XNU entry → `arm_init`, VM, IOKit, AMFI | **works** with dizi's 2026-11-14 payload: stops at `Failed to mount root device`, as on dizi |
+| Our own payload (board config for boston), UFS root on `userdata` (LUN 4) | next |
+| Display, input, userspace | not started |
 
 What differs from dizi, to be measured on the phone first:
 - **Bootloader.** Motorola ABL (MBM 3.0) instead of Xiaomi's. The stock image format is the same as dizi's (boot.img
