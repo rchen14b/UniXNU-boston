@@ -1,0 +1,16 @@
+vegas26 (8796): 8796's MakeInc.def never uses CFLAGS_EXTRA (10063 appends it to CFLAGS), so every -D the build script passes
+there was dropped - XNU_NATIVE_PAN among them: the kernel had no PAN handling at all (0 msr PAN), the CPU set PAN on each exception
+entry and every copyin/copyout after a syscall faulted forever (launchd stuck in _bcopyin, iOS 16, 2026-12-11). Same fix as nuwa's
+8796-nuwa-panic-fallback.patch.
+
+--- a/makedefs/MakeInc.def
++++ b/makedefs/MakeInc.def
+@@ -309,7 +309,7 @@
+ 	-fsigned-bitfields \
+ 	-fmerge-all-constants \
+ 	-fno-c++-static-destructors \
+-	$(OTHER_CFLAGS)
++	$(OTHER_CFLAGS) $(CFLAGS_EXTRA)
+ 
+ CFLAGS_RELEASE	=
+ CFLAGS_DEVELOPMENT	=

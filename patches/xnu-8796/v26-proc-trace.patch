@@ -1,0 +1,62 @@
+vegas26: v26-proctrace=1 prints each successful exec ("v26 exec PID PATH") and each process exit
+("v26 exit PID NAME st=STATUS ns=REASON_NAMESPACE code=REASON_CODE") on the console, first 600 events,
+so a photo shows how far launchd gets after the root and SystemOS mounts.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2218,7 +2218,28 @@
+  *	vn_rdwr:???			[anything vn_rdwr can return]
+  *	<ex_imgact>:???			[anything an imgact can return]
+  *	EDEADLK				Process is being terminated
++ */
++/*
++ * vegas26: with v26-proctrace=1 every successful exec and every process exit is printed on the console
++ * (first 600 events), so a photo of the screen shows how far launchd's early boot gets.
+  */
++int vegas26_proc_trace_take(void);
++int
++vegas26_proc_trace_take(void)
++{
++	static int mode = -1;
++	static uint32_t budget = 600;
++	if (mode < 0) {
++		uint32_t value = 0;
++		mode = (PE_parse_boot_argn("v26-proctrace", &value, sizeof(value)) && value) ? 1 : 0;
++	}
++	if (!mode || budget == 0) {
++		return 0;
++	}
++	budget--;
++	return 1;
++}
++
+ static int
+ exec_activate_image(struct image_params *imgp)
+ {
+@@ -2377,6 +2398,9 @@
+ 	if (error == -1) {
+ 		error = ENOEXEC;
+ 	} else if (error == 0) {
++		if (vegas26_proc_trace_take()) {
++			printf("v26 exec %d %s\n", proc_getpid(vfs_context_proc(imgp->ip_vfs_context)), excpath);
++		}
+ 		if (imgp->ip_flags & IMGPF_INTERPRET && ndp->ni_vp) {
+ 			AUDIT_ARG(vnpath, ndp->ni_vp, ARG_VNODE2);
+ 		}
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2202,6 +2202,14 @@
+ 	proc_unlock(p);
+ 	pid = proc_getpid(p);
+ 	exitval = p->p_xstat;
++	{
++		extern int vegas26_proc_trace_take(void);
++		if (vegas26_proc_trace_take()) {
++			os_reason_t why = p->p_exit_reason;
++			printf("v26 exit %d %s st=0x%x ns=%u code=0x%llx\n", pid, p->p_comm, exitval,
++			    why ? why->osr_namespace : 0, why ? (unsigned long long)why->osr_code : 0ULL);
++		}
++	}
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);

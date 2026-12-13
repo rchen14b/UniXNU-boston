@@ -1,0 +1,38 @@
+vegas26 (xnu-8796 port of vegas26-rt-normal-nc.patch): real-time (VM_WIMG_RT) memory as Normal non-cacheable instead of
+Device-nGnRnE on BCM2837, so the CPU renderer can bzero IOSurfaces (backboardd alignment fault in
+CA::OGL::SWContext::set_surface, 2026-12-11 on iPadOS). xnu-8796 has no CACHE_ATTRINDX_RT: the attribute is chosen in
+wimg_to_pte (pmap.c, case VM_WIMG_RT). The commpage capability bit (kHasUCNormalMemory) is left as the real device has it.
+
+diff --git a/osfmk/arm/memory_types.h b/osfmk/arm/memory_types.h
+index 0dc822d..a490ab8 100644
+--- a/osfmk/arm/memory_types.h
++++ b/osfmk/arm/memory_types.h
+@@ -44,7 +44,8 @@
+ #define VM_WIMG_POSTED                    (VM_MEM_COHERENT | VM_MEM_NOT_CACHEABLE | VM_MEM_GUARDED | VM_MEM_EARLY_ACK) // 0x27
+ #define VM_WIMG_WTHRU                     (VM_MEM_WRITE_THROUGH | VM_MEM_COHERENT | VM_MEM_GUARDED) // 0xb
+ #define VM_WIMG_WCOMB                     (VM_MEM_NOT_CACHEABLE | VM_MEM_COHERENT) // 0x6
+-#if HAS_UCNORMAL_MEM
++/* vegas26: real-time (IOSurface/graphics) memory as Normal non-cacheable on BCM2837 too; see proc_reg.h CACHE_ATTRINDX_RT. */
++#if HAS_UCNORMAL_MEM || defined(BCM2837)
+ #define VM_WIMG_RT                        (VM_WIMG_WCOMB | VM_MEM_RT) // 0x16
+ #else
+ #define VM_WIMG_RT                        (VM_WIMG_IO | VM_MEM_RT) // 0x17
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 9aa28c4..10394b0 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -5683,7 +5683,13 @@ wimg_to_pte(unsigned int wimg, __unused pmap_paddr_t pa)
+ 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
+ 		break;
+ 	case VM_WIMG_RT:
+-#if HAS_UCNORMAL_MEM
++	/*
++	 * vegas26: on BCM2837 real-time memory was Device-nGnRnE. CoreAnimation's CPU renderer (CA::OGL::SWContext::set_surface)
++	 * clears its IOSurfaces with bzero, whose DC ZVA takes an alignment fault on Device memory (backboardd EXC_BAD_ACCESS,
++	 * ESR 0x92000061 on iPadOS, 2026-12-11). Normal non-cacheable is what RT means where it exists. (xnu-8796 picks the RT
++	 * attribute here; xnu-10063 has CACHE_ATTRINDX_RT in proc_reg.h instead.)
++	 */
++#if HAS_UCNORMAL_MEM || defined(BCM2837)
+ 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
+ #else
+ 		pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_DISABLE);

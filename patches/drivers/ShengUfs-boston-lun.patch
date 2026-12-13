@@ -1,0 +1,192 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index b223685..f739045 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -44,6 +44,19 @@ extern const uint8_t verified_root_key[];
+ #include "SmmuTakeover.h"
+ 
+ static UfsRootDiagnostics gRootDiagnostic;
++// boston: the LUN that holds the root partition (native-ufs-lun=N). The Moto G Stylus 5G 2024 keeps userdata on LUN 4;
++// SM8550 and dizi keep it on LUN 0, the default. GPT, window, store and sync I/O all use it.
++static uint8_t ufsDataLun (void)
++{
++  static bool parsed;
++  static uint8_t lun;
++  if (!parsed) {
++    uint32_t value = 0;
++    if (PE_parse_boot_argn ("native-ufs-lun", &value, sizeof (value)) && value < 8) lun = static_cast<uint8_t> (value);
++    parsed = true;
++  }
++  return lun;
++}
+ static bool gRootDiagnosticEnabled;
+ // dizi: every driver stage also goes to the boot-progress page (package/BootProgressRuan.c), so a hang shows its step.
+ extern "C" void boot_progress_stage(const char *);
+@@ -1507,7 +1520,7 @@ static bool hostBringUp (const char **why)
+   for (unsigned attempt = 0; attempt < 20; attempt++) {
+     uint8_t tur[6] = { 0, 0, 0, 0, 0, 0 };
+     uint32_t scsi = 0;
+-    if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
++    if (hostScsi (ufsDataLun (), tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
+       gHost.ready = true;
+       hostEnableInterrupt ();
+       return true;
+@@ -1516,7 +1529,7 @@ static bool hostBringUp (const char **why)
+     IOSleep (10);
+   }
+   gHost.ready = false;
+-  *why = "LUN 0 not ready";
++  *why = "data LUN not ready";
+   return false;
+ }
+ }
+@@ -1641,7 +1654,7 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
+   int ok = 1;
+   while (blocks) {
+     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+-    if (hostRead4k (0, gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
++    if (hostRead4k (ufsDataLun (), gStoreRegionFirst + rel, chunk, dst) != kIOReturnSuccess) { ok = 0; break; }
+     dst = static_cast<uint8_t *> (dst) + chunk * 4096ULL;
+     rel += chunk;
+     blocks -= chunk;
+@@ -1659,7 +1672,7 @@ static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
+   int ok = 1;
+   while (blocks) {
+     uint32_t chunk = blocks > kXferMax / 4096 ? static_cast<uint32_t> (kXferMax / 4096) : blocks;
+-    if (hostWrite4k (0, gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) { ok = 0; break; }
++    if (hostWrite4k (ufsDataLun (), gStoreRegionFirst + rel, chunk, src, fua) != kIOReturnSuccess) { ok = 0; break; }
+     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+     rel += chunk;
+     blocks -= chunk;
+@@ -1845,7 +1858,7 @@ extern "C" int native_ufs_log_write (uint64_t rel, uint32_t blocks, const void *
+   if (!gLogRegionBlocks || !src || !blocks || rel >= gLogRegionBlocks || blocks > gLogRegionBlocks - rel) return 0;
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+-    if (hostWrite4k (0, gLogRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;
++    if (hostWrite4k (ufsDataLun (), gLogRegionFirst + rel, chunk, src) != kIOReturnSuccess) return 0;
+     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+     rel += chunk;
+     blocks -= chunk;
+@@ -1862,7 +1875,7 @@ extern "C" int native_ufs_export_write (uint64_t rel, uint32_t blocks, const voi
+   const uint64_t base = gLogRegionFirst - kExportBlocks;
+   while (blocks) {
+     uint32_t chunk = blocks > kDataMax / 4096 ? static_cast<uint32_t> (kDataMax / 4096) : blocks;
+-    if (hostWrite4k (0, base + rel, chunk, src) != kIOReturnSuccess) return 0;
++    if (hostWrite4k (ufsDataLun (), base + rel, chunk, src) != kIOReturnSuccess) return 0;
+     src = static_cast<const uint8_t *> (src) + chunk * 4096ULL;
+     rel += chunk;
+     blocks -= chunk;
+@@ -1920,13 +1933,13 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+ {
+   if (!gStoreGeometry.valid || !gHost.ready) return 1;
+   static uint8_t block[4096];
+-  if (hostRead4k (0, 1, 1, block) != kIOReturnSuccess) return 2;
++  if (hostRead4k (ufsDataLun (), 1, 1, block) != kIOReturnSuccess) return 2;
+   uint32_t headerBytes = le32 (block + 12);
+   if (headerBytes < 92 || headerBytes > 4096 || rootCrc32 (block, headerBytes, true) != le32 (block + 16) ||
+       le32 (block + 16) != gStoreGeometry.headerCrc) return 3;
+   uint32_t blocks = (gStoreGeometry.entryCount * 128 + 4095) / 4096;
+   static uint8_t entries[4096 * 4];
+-  if (blocks > 4 || hostRead4k (0, gStoreGeometry.entriesLba, blocks, entries) != kIOReturnSuccess) return 4;
++  if (blocks > 4 || hostRead4k (ufsDataLun (), gStoreGeometry.entriesLba, blocks, entries) != kIOReturnSuccess) return 4;
+   return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
+ }
+ 
+@@ -1992,7 +2005,7 @@ public:
+   char *getVendorString () override { return const_cast<char *> ("Native"); }
+   char *getProductString () override { return label; }
+   char *getRevisionString () override { return const_cast<char *> ("1.0"); }
+-  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS LUN 0 userdata window, read-only"); }
++  char *getAdditionalDeviceInfoString () override { return const_cast<char *> ("UFS root window, read-only"); }
+   IOReturn reportBlockSize (UInt64 *value) override { *value = 512; return kIOReturnSuccess; }
+   IOReturn reportEjectability (bool *value) override { *value = false; return kIOReturnSuccess; }
+   IOReturn reportMaxValidBlock (UInt64 *value) override { *value = bytes / 512 - 1; return kIOReturnSuccess; }
+@@ -2106,7 +2119,7 @@ static bool readPolicyTable (const char *window, uint8_t *table, uint64_t tableB
+   while (done < tableBytes) {
+     uint64_t left = tableBytes - done;
+     uint32_t blocks = static_cast<uint32_t> (left >= kDataMax ? kDataMax / 4096 : (left + 4095) / 4096);
+-    if (hostRead4k (0, lba, blocks, gScratch) != kIOReturnSuccess) return false;
++    if (hostRead4k (ufsDataLun (), lba, blocks, gScratch) != kIOReturnSuccess) return false;
+     uint64_t take = left < blocks * 4096ULL ? left : blocks * 4096ULL;
+     memcpy (table + done, gScratch, take);
+     done += take;
+@@ -2304,7 +2317,7 @@ IOReturn NativeUfsBlock::doAsyncReadWrite (IOMemoryDescriptor *buffer, UInt64 bl
+     void unlock () {}
+     IOReturn read (uint64_t lba, uint32_t blocks, void *out) {
+       uint64_t t0 = timerTicks ();
+-      IOReturn r = hostRead4k (0, lba, blocks, out);
++      IOReturn r = hostRead4k (ufsDataLun (), lba, blocks, out);
+       __atomic_fetch_add (&native_ufs_read_ticks, timerTicks () - t0, __ATOMIC_RELAXED);
+       return r;
+     }
+@@ -2691,7 +2704,7 @@ bool NativeUfs::start (IOService *provider)
+     uint32_t seen[4] = {};
+     for (uint32_t index = 0; index < layout->windows && index < 4; index++) {
+       uint64_t absolute = layout->userdataFirst * 4096ULL + layout->window[index].offset;
+-      if (hostRead4k (0, absolute / 4096, 1, gScratch) == kIOReturnSuccess) {
++      if (hostRead4k (ufsDataLun (), absolute / 4096, 1, gScratch) == kIOReturnSuccess) {
+         seen[index] = 1;
+         sig[index][0] = le32 (gScratch + 512);
+         sig[index][1] = le32 (gScratch + 516);
+diff --git a/RootCommands.h b/RootCommands.h
+index 577e9d5..52182e7 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -540,7 +540,7 @@ static bool hostStoreOpen (uint64_t first, uint64_t blocks)
+ // WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+-  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
++  if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != ufsDataLun () || !hostInWindow (lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+   UfsPrd prd[kMaxPrds];
+@@ -563,7 +563,7 @@ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const v
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 2000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
++    status = hostScsiDir (slot, ufsDataLun (), cdb, 10, 1, blocks * 4096U, 2000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   hostSlotGive (slot, pooled);
+@@ -580,7 +580,7 @@ static IOReturn hostSyncCache (void)
+   uint32_t scsi = 0;
+   IOReturn status;
+   for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, 0, cdb, 10, 0, 0, 10000000, &scsi);
++    status = hostScsiDir (slot, ufsDataLun (), cdb, 10, 0, 0, 10000000, &scsi);
+     if (!hostRetryable (status, scsi, attempt)) break;
+   }
+   hostSlotGive (slot, pooled);
+diff --git a/RootLayout.h b/RootLayout.h
+index 757b648..b9d9f36 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -62,7 +62,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+   gRootDiagnostic.stage = "GPT header";
+   bzero (layout, sizeof (*layout));
+-  if (hostRead4k (0, 1, 1, gScratch) != kIOReturnSuccess) {
++  if (hostRead4k (ufsDataLun (), 1, 1, gScratch) != kIOReturnSuccess) {
+     *why = "GPT header read";
+     return false;
+   }
+@@ -97,7 +97,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     return false;
+   }
+   gRootDiagnostic.stage = "GPT entries";
+-  if (hostRead4k (0, entriesLba, blocks, gScratch) != kIOReturnSuccess) {
++  if (hostRead4k (ufsDataLun (), entriesLba, blocks, gScratch) != kIOReturnSuccess) {
+     *why = "GPT entries read";
+     return false;
+   }
+@@ -155,7 +155,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   gRootDiagnostic.last = layout->userdataLast;
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+-  if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
++  if (hostRead4k (ufsDataLun (), layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+     *why = "userdata first block read";
+     return false;
+   }

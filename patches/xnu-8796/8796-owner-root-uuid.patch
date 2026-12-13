@@ -1,0 +1,23 @@
+xnu-8796 (vegas26 iOS 16): native_owner_cache_prepare passes the OS root volume UUID of the OS profile
+(XNU_OWNER_ROOT_VOLUME_UUID, from [root] os_volume_uuid via build/xnu/owner-data-volume.h) to the boot-manifest publisher
+instead of the 21H461 literal; NativeUfs answers the manifest digest only for its own volume's UUID (NativeUfs.cpp), so the
+literal made the SystemOS mount fail with EAUTH on 20H392. The literal stays the fallback. (NX769J does the same.)
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 07de719..747e9bf 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -6895,7 +6895,12 @@ done:
+ 	if (!root_recheck) error = EAUTH;
+ #if defined(XNU_OWNER_BOOT_MANIFEST) && XNU_OWNER_BOOT_MANIFEST
+ 	if (!error && cache_authorized && root_recheck &&
+-	    !native_owner_publish_boot_manifest(root_device, "04769D26-2CA0-4825-B443-E2E5F88300F2",
++	    !native_owner_publish_boot_manifest(root_device,
++#ifdef XNU_OWNER_ROOT_VOLUME_UUID
++	        XNU_OWNER_ROOT_VOLUME_UUID,
++#else
++	        "04769D26-2CA0-4825-B443-E2E5F88300F2",
++#endif
+ 	        selected, volume)) error = EAUTH;
+ #endif
+ #if defined(XNU_OWNER_CACHE_STARTUP) && XNU_OWNER_CACHE_STARTUP

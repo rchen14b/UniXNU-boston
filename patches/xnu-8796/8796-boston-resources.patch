@@ -1,0 +1,34 @@
+boston (iOS 16 / 20H392): publish IONVRAM and AKSKernelServices at bsd_init when unixnu-ionvram=1 / unixnu-aksres=1.
+AppleImage4 waits for IONVRAM and AMFI for AKSKernelServices on boards without an NVRAM controller or AppleKeyStore
+(the Moto G Power 2026 port published them from its board code; this keeps it in the kernel).
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index ed45948..11baab2 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -572,6 +572,25 @@ void
+ bsd_init(void)
+ {
+ 	boot_progress_stage("bsd_init enter");
++	{
++		/*
++		 * boston (iOS 16, 20H392) on a board without an NVRAM controller or an AppleKeyStore: AppleImage4's start() waits
++		 * for the IONVRAM resource and AMFI asks for AKSKernelServices with callPlatformFunction(wait = true), so both
++		 * stall boot (found on the Moto G Power 2026 port). unixnu-ionvram=1 / unixnu-aksres=1 publish them up front;
++		 * without a provider AMFI then gets kIOReturnUnsupported at once and goes on.
++		 */
++		extern void IOServicePublishResource(const char *property, boolean_t value);
++		uint32_t unixnu_res = 0;
++		if (PE_parse_boot_argn("unixnu-ionvram", &unixnu_res, sizeof(unixnu_res)) && unixnu_res) {
++			IOServicePublishResource("IONVRAM", TRUE);
++			printf("unixnu: published IONVRAM (no NVRAM controller)\n");
++		}
++		unixnu_res = 0;
++		if (PE_parse_boot_argn("unixnu-aksres", &unixnu_res, sizeof(unixnu_res)) && unixnu_res) {
++			IOServicePublishResource("AKSKernelServices", TRUE);
++			printf("unixnu: published AKSKernelServices (no provider)\n");
++		}
++	}
+ 	struct uthread *ut;
+ 	vnode_t init_rootvnode = NULLVP;
+ 	struct proc_ro_data kernproc_ro_data = {

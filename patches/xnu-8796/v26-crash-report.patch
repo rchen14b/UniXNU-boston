@@ -1,0 +1,29 @@
+vegas26: print user process crashes (exception, codes, pc/lr/far/esr, frame-pointer backtrace, shared cache slide) on the
+USB debug link, so a crash like backboardd opening Settings (2026-12-11) can be symbolized on the host.
+
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -659,6 +659,23 @@
+ 
+ 	assert(exception != EXC_RPC_ALERT);
+ 
++	/* vegas26: user process crashes on the USB debug link (osfmk/kern/thread.c vegas26_crash_thread), at most 64 a boot. */
++	{
++		extern void vegas26_crash_thread(task_t, thread_t, const char *);
++		static uint32_t v26_crash_reports;
++		task_t v26_task = get_threadtask(thread);
++		if (exception != EXC_RESOURCE && exception != EXC_CORPSE_NOTIFY && exception != EXC_SYSCALL &&
++		    exception != EXC_MACH_SYSCALL && v26_task != kernel_task && v26_crash_reports < 64) {
++			char v26_label[96];
++			__auto_type v26_bsd = get_bsdtask_info(v26_task);
++			v26_crash_reports++;
++			snprintf(v26_label, sizeof(v26_label), "%d:%s exc %d code %llx %llx", v26_bsd ? proc_pid(v26_bsd) : -1,
++			    v26_bsd ? proc_name_address(v26_bsd) : "?", exception, codeCnt > 0 ? (unsigned long long)code[0] : 0ULL,
++			    codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
++			vegas26_crash_thread(v26_task, thread, v26_label);
++		}
++	}
++
+ 	/*
+ 	 * If this behavior has been requested by the the kernel
+ 	 * (due to the boot environment), we should panic if we

@@ -1,0 +1,212 @@
+vegas26: the link's "bt" also prints kernel return addresses (switch frame and frame chain of a blocked thread, the pc/lr and
+chain of a preempted one's last kernel-mode interrupt), walks user frames only through resident pages and prints the shared region
+last; and "bt user" lists every thread outside kernel_task from the global thread list without proc or task locks. All of these
+for iOS 16, 2026-12-11, where launchd stuck after exec hung the original bt. Symbolize with the unstripped kernel.
+
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4387,21 +4387,13 @@
+ vegas26_inspect_task(task_t task, const char *label)
+ {
+ 	struct v26_th {
+-		uint64_t tid, pc, lr, fp, sp, wait;
++		uint64_t tid, pc, lr, fp, sp, wait, kfp, klr, kbase, ipc, ilr, ifp;
+ 		int state, pri, hint;
+ 		char name[MAXTHREADNAMESIZE];
+ 	};
+ 	enum { V26_MAX = 48 };
+ 	struct v26_th *th = kalloc_data(sizeof(struct v26_th) * V26_MAX, Z_WAITOK | Z_ZERO);
+ 	unsigned count = 0, total = 0;
+-	vm_shared_region_t sr = vm_shared_region_get(task);
+-	if (sr != NULL) {
+-		printf("v26bt %s exe %llx shared base %llx size %llx slide %x\n", label, (uint64_t)task->mach_header_vm_address,
+-		    (uint64_t)sr->sr_base_address, (uint64_t)sr->sr_size, sr->sr_slide);
+-		vm_shared_region_deallocate(sr);
+-	} else {
+-		printf("v26bt %s exe %llx no shared region\n", label, (uint64_t)task->mach_header_vm_address);
+-	}
+ 	if (th == NULL) {
+ 		return;
+ 	}
+@@ -4425,6 +4417,23 @@
+ 			t->lr = get_saved_state_lr(ss);
+ 			t->fp = get_saved_state_fp(ss);
+ 			t->sp = get_saved_state_sp(ss);
++		}
++		/*
++		 * vegas26-kernel-bt: where a thread sits in the kernel. A blocked one: its switch frame at the top of its kernel stack. A
++		 * preempted one: also the state its last kernel-mode interrupt saved (machine.kpcb), i.e. the code it was running.
++		 */
++		if (thread->kernel_stack != 0 && thread != current_thread()) {
++			t->kbase = thread->kernel_stack;
++			if (thread->machine.kstackptr != 0) {
++				const struct arm_kernel_saved_state *ks = (const struct arm_kernel_saved_state *)(uintptr_t)thread->machine.kstackptr;
++				t->kfp = ks->fp;
++				t->klr = ks->lr;
++			}
++			if (thread->machine.kpcb != NULL) {
++				t->ipc = get_saved_state_pc(thread->machine.kpcb);
++				t->ilr = get_saved_state_lr(thread->machine.kpcb);
++				t->ifp = get_saved_state_fp(thread->machine.kpcb);
++			}
+ 		}
+ 	}
+ 	task_unlock(task);
+@@ -4436,7 +4445,10 @@
+ 		uint64_t fp = t->fp;
+ 		for (unsigned depth = 0; depth < 16 && fp != 0 && (fp & 7) == 0; depth++) {
+ 			uint64_t pair[2] = { 0, 0 };
+-			if (vm_map_read_user(task->map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS || pair[1] == 0) {
++			/* vegas26-kernel-bt: only resident stack pages; a page-in here can block the link forever (iOS 16, 2026-12-11). */
++			extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
++			if (pmap_find_phys(get_task_pmap(task), fp) == 0 || pmap_find_phys(get_task_pmap(task), fp + 8) == 0 ||
++			    vm_map_read_user(task->map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS || pair[1] == 0) {
+ 				break;
+ 			}
+ 			used += (unsigned)snprintf(frames + used, sizeof(frames) - used, " %llx", pair[1]);
+@@ -4448,8 +4460,45 @@
+ 		frames[used] = 0;
+ 		printf("v26bt %s tid %llu '%s' st %x pri %d hint %d wait %llx pc %llx lr %llx sp %llx |%s\n", label, t->tid, t->name,
+ 		    t->state, t->pri, t->hint, t->wait, t->pc, t->lr, t->sp, frames);
++		extern vm_offset_t kernel_stack_size;
++		for (unsigned pass = 0; pass < 2 && t->kbase != 0; pass++) {
++			uint64_t kfp = pass ? t->ifp : t->kfp, first = pass ? t->ipc : t->klr;
++			if (first == 0) {
++				continue;
++			}
++			char kframes[16 * 17 + 1];
++			unsigned kused = 0;
++			if (pass) {
++				kused += (unsigned)snprintf(kframes + kused, sizeof(kframes) - kused, " %llx", t->ilr);
++			}
++			for (unsigned depth = 0; depth < 15 && kfp >= t->kbase && kfp + 16 <= t->kbase + kernel_stack_size && (kfp & 7) == 0; depth++) {
++				const uint64_t *pair = (const uint64_t *)(uintptr_t)kfp;
++				if (pair[1] == 0) {
++					break;
++				}
++				kused += (unsigned)snprintf(kframes + kused, sizeof(kframes) - kused, " %llx", pair[1]);
++				if (pair[0] <= kfp) {
++					break;
++				}
++				kfp = pair[0];
++			}
++			kframes[kused] = 0;
++			printf("v26bt %s tid %llu kernel %s %llx |%s\n", label, t->tid, pass ? "interrupted pc" : "lr", first, kframes);
++		}
+ 	}
+ 	kfree_data(th, sizeof(struct v26_th) * V26_MAX);
++	/*
++	 * vegas26-kernel-bt: the shared region last. vm_shared_region_get takes the shared region lock, which a task stuck mapping its
++	 * cache holds (launchd on iOS 16, 2026-12-11): the thread lines above are already out when that blocks.
++	 */
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		printf("v26bt %s exe %llx shared base %llx size %llx slide %x\n", label, (uint64_t)task->mach_header_vm_address,
++		    (uint64_t)sr->sr_base_address, (uint64_t)sr->sr_size, sr->sr_slide);
++		vm_shared_region_deallocate(sr);
++	} else {
++		printf("v26bt %s exe %llx no shared region\n", label, (uint64_t)task->mach_header_vm_address);
++	}
+ }
+ 
+ /*
+@@ -4457,6 +4506,99 @@
+  * patches/xnu/vegas26-crash-report.patch) in the faulting thread: its pc/lr, fault address and syndrome, up to 24 frame-pointer
+  * return addresses, and the main executable and shared cache slide for host symbolization.
+  */
++/*
++ * vegas26-kernel-bt: the link's "bt user". Every thread outside kernel_task, from the global thread list under tasks_threads_lock
++ * only: no proc or task lock (proc_find waits while a process is in exec, and a stuck thread may hold its task lock - both hung the
++ * link on iOS 16, 2026-12-11), no user memory reads. Per thread: pid, state, wait event, block hint, user pc/lr, kernel frames.
++ */
++extern lck_mtx_t tasks_threads_lock;
++void vegas26_inspect_user_threads(void);
++void
++vegas26_inspect_user_threads(void)
++{
++	struct v26_ut {
++		uint64_t tid, wait, kfp, klr, kbase, ipc, ilr, ifp, upc, ulr;
++		int state, pri, hint, pid;
++		char name[MAXTHREADNAMESIZE];
++	};
++	enum { V26_UMAX = 64 };
++	extern vm_offset_t kernel_stack_size;
++	struct v26_ut *ut = kalloc_data(sizeof(struct v26_ut) * V26_UMAX, Z_WAITOK | Z_ZERO);
++	if (ut == NULL) {
++		return;
++	}
++	unsigned count = 0, total = 0;
++	lck_mtx_lock(&tasks_threads_lock);
++	thread_t thread;
++	queue_iterate(&threads, thread, thread_t, threads) {
++		task_t owner = get_threadtask(thread);
++		if (owner == kernel_task || owner == TASK_NULL) {
++			continue;
++		}
++		total++;
++		if (count >= V26_UMAX) {
++			continue;
++		}
++		struct v26_ut *t = &ut[count++];
++		t->tid = thread_tid(thread);
++		thread_get_thread_name(thread, t->name);
++		t->state = thread->state;
++		t->pri = thread->sched_pri;
++		t->hint = thread->block_hint;
++		t->wait = (uint64_t)thread->wait_event;
++		t->pid = task_pid(owner);
++		if (thread->machine.upcb != NULL) {
++			t->upc = get_saved_state_pc(thread->machine.upcb);
++			t->ulr = get_saved_state_lr(thread->machine.upcb);
++		}
++		if (thread->kernel_stack != 0 && thread != current_thread()) {
++			t->kbase = thread->kernel_stack;
++			if (thread->machine.kstackptr != 0) {
++				const struct arm_kernel_saved_state *ks = (const struct arm_kernel_saved_state *)(uintptr_t)thread->machine.kstackptr;
++				t->kfp = ks->fp;
++				t->klr = ks->lr;
++			}
++			if (thread->machine.kpcb != NULL) {
++				t->ipc = get_saved_state_pc(thread->machine.kpcb);
++				t->ilr = get_saved_state_lr(thread->machine.kpcb);
++				t->ifp = get_saved_state_fp(thread->machine.kpcb);
++			}
++		}
++	}
++	lck_mtx_unlock(&tasks_threads_lock);
++	printf("v26bt user: %u thread(s) outside kernel_task\n", total);
++	for (unsigned i = 0; i < count; i++) {
++		struct v26_ut *t = &ut[i];
++		printf("v26bt user pid %d tid %llu '%s' st %x pri %d hint %d wait %llx upc %llx ulr %llx\n", t->pid, t->tid, t->name,
++		    t->state, t->pri, t->hint, t->wait, t->upc, t->ulr);
++		for (unsigned pass = 0; pass < 2 && t->kbase != 0; pass++) {
++			uint64_t kfp = pass ? t->ifp : t->kfp, first = pass ? t->ipc : t->klr;
++			if (first == 0) {
++				continue;
++			}
++			char kframes[16 * 17 + 1];
++			unsigned kused = 0;
++			if (pass) {
++				kused += (unsigned)snprintf(kframes + kused, sizeof(kframes) - kused, " %llx", t->ilr);
++			}
++			for (unsigned depth = 0; depth < 15 && kfp >= t->kbase && kfp + 16 <= t->kbase + kernel_stack_size && (kfp & 7) == 0; depth++) {
++				const uint64_t *pair = (const uint64_t *)(uintptr_t)kfp;
++				if (pair[1] == 0) {
++					break;
++				}
++				kused += (unsigned)snprintf(kframes + kused, sizeof(kframes) - kused, " %llx", pair[1]);
++				if (pair[0] <= kfp) {
++					break;
++				}
++				kfp = pair[0];
++			}
++			kframes[kused] = 0;
++			printf("v26bt user pid %d tid %llu kernel %s %llx |%s\n", t->pid, t->tid, pass ? "interrupted pc" : "lr", first, kframes);
++		}
++	}
++	kfree_data(ut, sizeof(struct v26_ut) * V26_UMAX);
++}
++
+ void vegas26_crash_thread(task_t task, thread_t thread, const char *label);
+ void
+ vegas26_crash_thread(task_t task, thread_t thread, const char *label)

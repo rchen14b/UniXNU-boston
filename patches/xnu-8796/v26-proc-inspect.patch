@@ -1,0 +1,207 @@
+vegas26: process inspection for the USB debug link: "ps" lists processes, "bt <pid|name>" prints every thread (state, block
+hint, wait event, user registers, frame-pointer return addresses) and the shared region slide for host symbolization.
+
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4374,3 +4374,122 @@
+ 	thread->t_dtrace_flags |= TH_DTRACE_EXECSUCCESS;
+ }
+ #endif /* CONFIG_DTRACE */
++
++/*
++ * vegas26: the USB debug link's "bt" command (package/UsbLink.cpp, through vegas26_inspect_pid in bsd/kern/kern_proc.c). For every
++ * thread of a task: name, state, scheduling priority, what it last blocked on (block_hint, kern/block_hint.h), its wait event, its
++ * user pc/lr/fp/sp and up to 16 frame-pointer return addresses; and the task's main executable header and shared region (base,
++ * slide) so the host can symbolize the addresses against the dyld shared cache. Read-only; for bring-up only.
++ */
++#include <vm/vm_shared_region.h>
++void vegas26_inspect_task(task_t task, const char *label);
++void
++vegas26_inspect_task(task_t task, const char *label)
++{
++	struct v26_th {
++		uint64_t tid, pc, lr, fp, sp, wait;
++		int state, pri, hint;
++		char name[MAXTHREADNAMESIZE];
++	};
++	enum { V26_MAX = 48 };
++	struct v26_th *th = kalloc_data(sizeof(struct v26_th) * V26_MAX, Z_WAITOK | Z_ZERO);
++	unsigned count = 0, total = 0;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		printf("v26bt %s exe %llx shared base %llx size %llx slide %x\n", label, (uint64_t)task->mach_header_vm_address,
++		    (uint64_t)sr->sr_base_address, (uint64_t)sr->sr_size, sr->sr_slide);
++		vm_shared_region_deallocate(sr);
++	} else {
++		printf("v26bt %s exe %llx no shared region\n", label, (uint64_t)task->mach_header_vm_address);
++	}
++	if (th == NULL) {
++		return;
++	}
++	task_lock(task);
++	thread_t thread;
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		total++;
++		if (count >= V26_MAX) {
++			continue;
++		}
++		struct v26_th *t = &th[count++];
++		t->tid = thread_tid(thread);
++		thread_get_thread_name(thread, t->name);
++		t->state = thread->state;
++		t->pri = thread->sched_pri;
++		t->hint = thread->block_hint;
++		t->wait = (uint64_t)thread->wait_event;
++		const arm_saved_state_t *ss = thread->machine.upcb;
++		if (ss != NULL) {
++			t->pc = get_saved_state_pc(ss);
++			t->lr = get_saved_state_lr(ss);
++			t->fp = get_saved_state_fp(ss);
++			t->sp = get_saved_state_sp(ss);
++		}
++	}
++	task_unlock(task);
++	printf("v26bt %s %u thread(s)\n", label, total);
++	for (unsigned i = 0; i < count; i++) {
++		struct v26_th *t = &th[i];
++		char frames[16 * 17 + 1];
++		unsigned used = 0;
++		uint64_t fp = t->fp;
++		for (unsigned depth = 0; depth < 16 && fp != 0 && (fp & 7) == 0; depth++) {
++			uint64_t pair[2] = { 0, 0 };
++			if (vm_map_read_user(task->map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS || pair[1] == 0) {
++				break;
++			}
++			used += (unsigned)snprintf(frames + used, sizeof(frames) - used, " %llx", pair[1]);
++			if (pair[0] <= fp) {
++				break;
++			}
++			fp = pair[0];
++		}
++		frames[used] = 0;
++		printf("v26bt %s tid %llu '%s' st %x pri %d hint %d wait %llx pc %llx lr %llx sp %llx |%s\n", label, t->tid, t->name,
++		    t->state, t->pri, t->hint, t->wait, t->pc, t->lr, t->sp, frames);
++	}
++	kfree_data(th, sizeof(struct v26_th) * V26_MAX);
++}
++
++/*
++ * vegas26: a user process crash on the USB debug link, from exception_triage_thread (osfmk/kern/exception.c,
++ * patches/xnu/vegas26-crash-report.patch) in the faulting thread: its pc/lr, fault address and syndrome, up to 24 frame-pointer
++ * return addresses, and the main executable and shared cache slide for host symbolization.
++ */
++void vegas26_crash_thread(task_t task, thread_t thread, const char *label);
++void
++vegas26_crash_thread(task_t task, thread_t thread, const char *label)
++{
++	uint64_t pc = 0, lr = 0, fp = 0, far = 0;
++	uint32_t esr = 0, slide = 0;
++	const arm_saved_state_t *ss = thread->machine.upcb;
++	if (ss != NULL) {
++		pc = get_saved_state_pc(ss);
++		lr = get_saved_state_lr(ss);
++		fp = get_saved_state_fp(ss);
++		far = get_saved_state_far(ss);
++		esr = get_saved_state_esr(ss);
++	}
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	char frames[24 * 17 + 1];
++	unsigned used = 0;
++	for (unsigned depth = 0; depth < 24 && fp != 0 && (fp & 7) == 0; depth++) {
++		uint64_t pair[2] = { 0, 0 };
++		if (vm_map_read_user(task->map, (vm_map_address_t)fp, pair, sizeof(pair)) != KERN_SUCCESS || pair[1] == 0) {
++			break;
++		}
++		used += (unsigned)snprintf(frames + used, sizeof(frames) - used, " %llx", pair[1]);
++		if (pair[0] <= fp) {
++			break;
++		}
++		fp = pair[0];
++	}
++	frames[used] = 0;
++	printf("v26crash %s pc %llx lr %llx far %llx esr %x exe %llx slide %x |%s\n", label, pc, lr, far, esr,
++	    (uint64_t)task->mach_header_vm_address, slide, frames);
++}
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -5092,4 +5092,76 @@
+ proc_ro_task(proc_ro_t pr)
+ {
+ 	return pr->pr_task;
++}
++
++/*
++ * vegas26: the USB debug link's "ps" and "bt" commands (package/UsbLink.cpp). ps lists pid, name and parent of every process;
++ * bt prints each thread of one process (by pid or by name) through vegas26_inspect_task (osfmk/kern/thread.c).
++ */
++extern void vegas26_inspect_task(task_t task, const char *label);
++void vegas26_ps(void);
++void vegas26_inspect_pid(int pid);
++void vegas26_inspect_name(const char *name);
++
++static int
++vegas26_collect_pids(int *pids, int max, const char *name)
++{
++	int n = 0;
++	proc_t p;
++	proc_list_lock();
++	ALLPROC_FOREACH(p) {
++		if (n >= max) {
++			break;
++		}
++		if (name == NULL || strncmp(p->p_comm, name, sizeof(p->p_comm)) == 0) {
++			pids[n++] = proc_getpid(p);
++		}
++	}
++	proc_list_unlock();
++	return n;
++}
++
++void
++vegas26_ps(void)
++{
++	static int pids[1024];
++	int n = vegas26_collect_pids(pids, 1024, NULL);
++	printf("v26ps %d processes\n", n);
++	for (int i = 0; i < n; i++) {
++		proc_t p = proc_find(pids[i]);
++		if (p != PROC_NULL) {
++			printf("v26ps %d %s ppid %d\n", pids[i], p->p_comm, proc_ppid(p));
++			proc_rele(p);
++		}
++	}
+ }
++
++void
++vegas26_inspect_pid(int pid)
++{
++	proc_t p = proc_find(pid);
++	if (p == PROC_NULL) {
++		printf("v26bt: no process %d\n", pid);
++		return;
++	}
++	char label[48];
++	snprintf(label, sizeof(label), "%d:%s", pid, p->p_comm);
++	task_t task = proc_task(p);
++	if (task != TASK_NULL) {
++		vegas26_inspect_task(task, label);
++	}
++	proc_rele(p);
++}
++
++void
++vegas26_inspect_name(const char *name)
++{
++	int pids[16];
++	int n = vegas26_collect_pids(pids, 16, name);
++	if (n == 0) {
++		printf("v26bt: no process named %s\n", name);
++	}
++	for (int i = 0; i < n; i++) {
++		vegas26_inspect_pid(pids[i]);
++	}
++}

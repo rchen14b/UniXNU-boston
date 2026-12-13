@@ -1,0 +1,34 @@
+vegas26 (8796): report a kernel fault loop - the same fault address faulting 5000 times in a row, i.e. vm_fault or arm_fast_fault
+reporting success without the access ever completing - with ESR, pc/lr, fault type and the mapped physical page. launchd spun so in
+_kernelrpc_mach_vm_allocate_trap on iOS 16 (2026-12-11).
+
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1560,6 +1560,27 @@
+ 
+ 	if (is_vm_fault(fault_code)) {
+ 		kern_return_t result = KERN_FAILURE;
++		/*
++		 * vegas26: a kernel fault that keeps recurring at one address is a fault loop (vm_fault or arm_fast_fault reports success
++		 * but the access faults again). launchd spun so in _kernelrpc_mach_vm_allocate_trap on iOS 16 (2026-12-11): report it.
++		 */
++		{
++			static vm_offset_t v26_loop_addr;
++			static uint32_t v26_loop_count, v26_loop_reports;
++			if (fault_addr == v26_loop_addr) {
++				if (++v26_loop_count == 5000 && v26_loop_reports < 4) {
++					extern ppnum_t pmap_find_phys(pmap_t map, addr64_t va);
++					v26_loop_reports++;
++					printf("v26 fault loop: far %llx esr %x code %x type %x pc %llx lr %llx recover %d translation %d phys page %x\n",
++					    (uint64_t)fault_addr, esr, fault_code, fault_type, (uint64_t)get_saved_state_pc(state),
++					    (uint64_t)get_saved_state_lr(state), recover, is_translation_fault(fault_code),
++					    (thread != THREAD_NULL && thread->map != VM_MAP_NULL) ? pmap_find_phys(thread->map->pmap, fault_addr) : 0);
++				}
++			} else {
++				v26_loop_addr = fault_addr;
++				v26_loop_count = 0;
++			}
++		}
+ 		vm_map_t      map;
+ 		int           interruptible;
+ 

@@ -1,0 +1,51 @@
+vegas26 (8796): give kernproc's fd_cdir its own reference on the root vnode, and log reboot(2).
+
+Ported from wh1stl3/UniXNU-nuwa patches/xnu/8796-nuwa-root-cdir-ref.patch (r29), made unconditional for
+this board. set_rootvnode() let kernproc's cdir ride on the reference the caller hands in for the root
+vnode itself. The reboot teardown releases kernproc cdir + initproc cdir + rootvnode, so the last release
+ran the usecount negative: on 20H392 keybagd's reboot() hung in vfs_unmountall -> dounmount -> vflush ->
+vnode_reclaim_internal -> vclean -> vnode_update_identity -> vnode_rele_internal (Assert), read on the
+device with `bt 11` (2026-12-12). The hold travels with fd_cdir and is dropped only when the cdir moves.
+
+reboot(2) also prints "v26 reboot PID NAME opt 0x.." so a userspace reboot request is visible on the
+USB link before the teardown starts.
+
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -427,10 +427,15 @@
+ 	mount_t new_mount = (new_rootvnode != NULL) ? new_rootvnode->v_mount : NULL;
+ 	vnode_t new_devvp = (new_mount != NULL) ? new_mount->mnt_devvp : NULL;
+ 	vnode_t old_rootvnode = rootvnode;
++	vnode_t old_cdir = (kernproc != PROC_NULL) ? kernproc->p_fd.fd_cdir : NULLVP;
+
+ 	new_rootvnode->v_flag |= VROOT;
+ 	rootvp = new_devvp;
+ 	rootvnode = new_rootvnode;
++	/* vegas26: kernproc's cdir holds its own usecount (see the patch header). */
++	if (old_cdir != new_rootvnode) {
++		vnode_ref(new_rootvnode);
++	}
+ 	kernproc->p_fd.fd_cdir = new_rootvnode;
+ 	if (new_devvp != NULL) {
+ 		rootdev = vnode_specrdev(new_devvp);
+@@ -442,6 +447,10 @@
+
+ 	if (old_rootvnode) {
+ 		vnode_rele(old_rootvnode);
++		/* and the cdir's own hold, which just moved to the new root above */
++		if (old_cdir == old_rootvnode && old_rootvnode != new_rootvnode) {
++			vnode_rele(old_rootvnode);
++		}
+ 	}
+ }
+
+--- a/bsd/kern/kern_xxx.c
++++ b/bsd/kern/kern_xxx.c
+@@ -110,6 +110,7 @@
+ #endif
+
+ 	AUDIT_ARG(cmd, uap->opt);
++	printf("v26 reboot %d %s opt 0x%x\n", proc_getpid(p), p->p_comm, uap->opt);
+
+ 	if ((error = suser(kauth_cred_get(), &p->p_acflag))) {
+ #if (DEVELOPMENT || DEBUG)

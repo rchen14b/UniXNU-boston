@@ -1,0 +1,43 @@
+vegas26 (8796): v26-noexec=NAME[,NAME...] makes exec of the named executables (last path component) fail with EPERM.
+
+The iPhone X image starts daemons for hardware this phone does not have, and some crash at once in a loop: locationd builds its
+baseband GNSS client (qmi::Client::create for com.apple.locationd.<n>.eurclient) and libxpc traps on the connection it releases
+(_xpc_api_misuse, 2026-12-12), every ~3 s with a corpse each time. A refused exec costs launchd one throttled respawn instead.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2199,6 +2199,34 @@
+ 	if (error) {
+ 		goto bad_notrans;
+ 	}
++	{
++		/* vegas26: the v26-noexec deny list (see the patch header). */
++		static char deny[96];
++		static int loaded = -1;
++		if (loaded < 0) {
++			loaded = PE_parse_boot_argn("v26-noexec", deny, sizeof(deny)) && deny[0] ? 1 : 0;
++		}
++		if (loaded == 1 && excpath != NULL) {
++			const char *base = excpath;
++			for (const char *c = excpath; *c; c++) {
++				if (*c == '/') {
++					base = c + 1;
++				}
++			}
++			size_t n = strlen(base);
++			for (const char *p = deny; *p;) {
++				const char *e = p;
++				while (*e && *e != ',') {
++					e++;
++				}
++				if ((size_t)(e - p) == n && n && strncmp(p, base, n) == 0) {
++					error = EPERM;
++					goto bad_notrans;
++				}
++				p = *e ? e + 1 : e;
++			}
++		}
++	}
+ 
+ 	/* Use excpath, which contains the copyin-ed exec path */
+ 	DTRACE_PROC1(exec, uintptr_t, excpath);

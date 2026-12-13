@@ -1,0 +1,25 @@
+vegas26 (8796): v26-fb-width=N reports N visible pixels per framebuffer row instead of the GOP width.
+
+The UEFI GOP mode is 1088 pixels wide because the MT6835 display engine needs a 32-pixel-aligned stride (4352 bytes); the
+panel shows the first 1080. With 1088 the iPhone UI sees a 362.67 x 796 pt screen at scale 3, for which UIKit has no status
+bar visual provider ("No status bar visual provider for screen ... Please see rdar://45025538": the red placeholder bar seen
+on 2026-12-12). With v_width 1080 (v_rowBytes stays 4352) the screen is 360 x 796 pt, the 1080-pixel phone class
+(_UIStatusBarVisualProvider_Split1080), and the GOP display copies 1080 pixels into each 1088-pixel row.
+
+--- a/pexpert/arm/pe_init.c
++++ b/pexpert/arm/pe_init.c
+@@ -424,6 +424,14 @@
+ 		PE_state.video.v_scale = ((boot_args_ptr->Video.v_depth >> kBootVideoDepthScaleShift) & kBootVideoDepthMask) + 1;
+ 		PE_state.video.v_display = boot_args_ptr->Video.v_display;
+ 		strlcpy(PE_state.video.v_pixelFormat, "BBBBBBBBGGGGGGGGRRRRRRRR", sizeof(PE_state.video.v_pixelFormat));
++		{
++			/* vegas26: the visible width of a stride-padded GOP mode (see the patch header). */
++			unsigned int visible = 0;
++			if (PE_parse_boot_argn("v26-fb-width", &visible, sizeof(visible)) && visible &&
++			    visible < PE_state.video.v_width && (unsigned long)visible * 4 <= PE_state.video.v_rowBytes) {
++				PE_state.video.v_width = visible;
++			}
++		}
+ 	}
+ 	if (!vm_initialized) {
+ 		/*

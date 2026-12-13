@@ -128,8 +128,8 @@ namespace {
 static const char *const kUsbStrings[4] = {
     "",
     "UniXNU",
-    "Redmi Pad Pro 5G Debug CDC",
-    "RUANDBG01"
+    "Moto G Stylus 5G 2024 Debug CDC",   // boston (was the ruan/dizi strings)
+    "BOSTONDBG1"                          // macOS: /dev/cu.usbmodemBOSTONDBG1*
 };
 
 static uint64_t nowMs() {

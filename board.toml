@@ -200,6 +200,7 @@ unixnu = "../UniXNU"
 
 [package.defconfig]
 "ipados-17.7.11-21H461" = "dizi_defconfig"
+"ios-16.7.16-20H392" = "boston_ios16_defconfig"
 
 # dizi's firmware publishes no Apple PMGR. Without this flag AMFI waits for an
 # ApplePMGRNub and panics with "AMFI: No PMGR?" at ConfigurationSettings.cpp:235
@@ -217,3 +218,72 @@ display-rotation = 0
 # with P3; the OS profile's iPad7,1 value is P3. With the text fixups' 8-bit BGRA policy the render server draws plain sRGB.
 [adt.product.string]
 artwork-display-gamut = "sRGB"
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# boston: iOS 16.7.16 (iPhone X, 20H392, XNU 8796), the target OS of this port (README "Target OS"). Build with
+# --os ios-16.7.16-20H392. Stage 1 = the kernel to the root mount on one CPU; storage, display and input come back later.
+# The XNU 8796 base series, the 20H392 binders and the ADT values come from the Moto G Power 2026 port (UniXNU-vegas26).
+[os_overrides."ios-16.7.16-20H392"]
+remove = ["payload.adt.owned_memory_outside_ranges", "payload.adt.owned_memory_outside_reserved"]
+
+[os_overrides."ios-16.7.16-20H392".components]
+include = ["ArmDTPlatform", "ArmCpu", "SoftwareAES", "XnuPrelink", "DarwinBoot"]
+
+[os_overrides."ios-16.7.16-20H392".kernel]
+config_fragments = ["arch:configs/common.config", "soc:configs/sm7435.config", "os:configs/ios.config"]
+patch_series = ["device:patches/xnu-8796/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  # NativeAES bound to the 20H392 IOAESAccelerator (the arm64 step's recorded bindings are 21H461 addresses).
+  "build-software-aes-bindings-20H392.py",
+  "build-mockfs-fixture.py",
+  "build-libpthread-kernel.py",
+  # The live USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp), started at bsd_init with ruan-usbdbg=1.
+  "build-usb-debug.py",
+]
+
+[os_overrides."ios-16.7.16-20H392".kernel.prelink]
+# XNU 8796 makes no .noctf kernel; emit-prelink-20H392.py adds the 20H392 Libm literal pool.
+kernel = "build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837.unstripped"
+tool = "scripts/emit-prelink-20H392.py"
+
+[os_overrides."ios-16.7.16-20H392".payload]
+volume = "BOSTONESP"
+# No entry probe: its stage hooks are laid out for the 10063 baseline kernel (scripts/patch-xnu-entry-probe.py).
+panic_screen = false
+text_fixups = []
+# Kept under 608 bytes: XNU 8796 reads boot_args.CommandLine[608].
+kernel_args = ["-v", "serial=3", "debug=0x14e", "-no_slto_panic", "cpus=1", "unixnu-ionvram=1", "unixnu-aksres=1", "ruan-usbdbg=1"]
+
+[os_overrides."ios-16.7.16-20H392".payload.adt]
+# As the G Power 2026 iOS 16 build (any stable mnemonic works; the OS profile supplies the iPhone X identity).
+chip_id = "0x72526"
+packed_data_ramdisk = false
+
+[os_overrides."ios-16.7.16-20H392".adt.defaults.u32]
+sleep-disabled = 1
+"no-effaceable-storage" = 1
+
+[os_overrides."ios-16.7.16-20H392".adt.chosen.u32]
+display-scale = 3
+kernel-ctrr-to-be-enabled = 0
+mix-n-match-prevention-status = 0
+effective-security-mode-ap = 1
+internal-use-only-unit = 0
+research-enabled = 0
+engineering-use-only-unit = 0
+factory-prerelease-global-trust = 0
+
+[os_overrides."ios-16.7.16-20H392".adt.chosen.bytes]
+boot-manifest-hash = "b88861a1aa3910b3eddde2898d5af81927e3ec5f8710a2cfe9040392c8042a328a93c24d97c6ebe568ad54dc35f8dd14"
+# Locally administered placeholder addresses (no Wi-Fi/Bluetooth driver yet).
+mac-address-wifi0 = "02b057000001"
+mac-address-bluetooth0 = "02b057000002"
+
+[os_overrides."ios-16.7.16-20H392".adt.chosen."manifest-properties".bytes]
+BNCH = "dc1bf042f64f35b49fee18a6c81a4d472aa482596efdf3abeb934321fed1b34256dd1a75efbd21abaa58779a3af31358"

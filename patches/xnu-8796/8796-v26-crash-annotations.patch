@@ -1,0 +1,313 @@
+vegas26: on EXC_CRASH, print the CrashReporter abort messages (libc++abi, CoreFoundation, libsystem_c, libdispatch
+__crash_info, found through the shared cache image table) and the return addresses left in the stale stack below the
+crashing thread (the throw path of an uncaught exception); throttle crash reports to 8 per process name a boot.
+
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -652,20 +652,31 @@
+ 
+ 	assert(exception != EXC_RPC_ALERT);
+ 
+-	/* vegas26: user process crashes on the USB debug link (osfmk/kern/thread.c vegas26_crash_thread), at most 64 a boot. */
++	/* vegas26: user process crashes on the USB debug link (osfmk/kern/thread.c vegas26_crash_thread), at most 512 a boot. */
+ 	{
+ 		extern void vegas26_crash_thread(task_t, thread_t, const char *);
++		extern void vegas26_crash_annotations(task_t, const char *);
++		extern void vegas26_crash_stackscan(task_t, thread_t, const char *);
++		extern bool vegas26_crash_throttle(const char *);
+ 		static uint32_t v26_crash_reports;
+ 		task_t v26_task = get_threadtask(thread);
+ 		if (exception != EXC_RESOURCE && exception != EXC_CORPSE_NOTIFY && exception != EXC_SYSCALL &&
+-		    exception != EXC_MACH_SYSCALL && v26_task != kernel_task && v26_crash_reports < 64) {
++		    exception != EXC_MACH_SYSCALL && v26_task != kernel_task && v26_crash_reports < 512) {
+ 			char v26_label[96];
+ 			__auto_type v26_bsd = get_bsdtask_info(v26_task);
+-			v26_crash_reports++;
+-			snprintf(v26_label, sizeof(v26_label), "%d:%s exc %d code %llx %llx", v26_bsd ? proc_pid(v26_bsd) : -1,
+-			    v26_bsd ? proc_name_address(v26_bsd) : "?", exception, codeCnt > 0 ? (unsigned long long)code[0] : 0ULL,
+-			    codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
+-			vegas26_crash_thread(v26_task, thread, v26_label);
++			const char *v26_name = v26_bsd ? proc_name_address(v26_bsd) : "?";
++			/* A process in a crash loop (AegirPoster) must not use up the reports: at most 8 per name a boot. */
++			if (!vegas26_crash_throttle(v26_name)) {
++				v26_crash_reports++;
++				snprintf(v26_label, sizeof(v26_label), "%d:%s exc %d code %llx %llx", v26_bsd ? proc_pid(v26_bsd) : -1,
++				    v26_name, exception, codeCnt > 0 ? (unsigned long long)code[0] : 0ULL,
++				    codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
++				vegas26_crash_thread(v26_task, thread, v26_label);
++				if (exception == EXC_CRASH) {
++					vegas26_crash_annotations(v26_task, v26_label);
++					vegas26_crash_stackscan(v26_task, thread, v26_label);
++				}
++			}
+ 		}
+ 	}
+ 
+--- a/osfmk/kern/thread.c
++++ b/osfmk/kern/thread.c
+@@ -4512,4 +4512,265 @@
+ 	frames[used] = 0;
+ 	printf("v26crash %s pc %llx lr %llx far %llx esr %x exe %llx slide %x |%s\n", label, pc, lr, far, esr,
+ 	    (uint64_t)task->mach_header_vm_address, slide, frames);
++}
++
++/*
++ * vegas26: crash reports per process name (exception.c): true once a name has been reported 8 times this boot. The table is
++ * unlocked; two crashes racing on it can only miscount, which is harmless for a debug print.
++ */
++bool vegas26_crash_throttle(const char *name);
++bool
++vegas26_crash_throttle(const char *name)
++{
++	enum { V26_NAMES = 32, V26_PER_NAME = 8 };
++	static char names[V26_NAMES][17];
++	static uint8_t hits[V26_NAMES];
++	for (unsigned i = 0; i < V26_NAMES; i++) {
++		if (names[i][0] == 0) {
++			strlcpy(names[i], name, sizeof(names[i]));
++			hits[i] = 1;
++			return false;
++		}
++		if (strncmp(names[i], name, sizeof(names[i]) - 1) == 0) {
++			if (hits[i] >= V26_PER_NAME) {
++				return true;
++			}
++			hits[i]++;
++			return false;
++		}
++	}
++	return false;
++}
++
++/*
++ * vegas26: why a process aborted (EXC_CRASH), from the CrashReporter annotations (__DATA,__crash_info, struct
++ * crashreporter_annotations_t: version, message, signature_string, backtrace, message2, ...) of the shared cache libraries that
++ * set them: libc++abi ("terminating due to uncaught exception of type ..."), CoreFoundation (uncaught NSException), libsystem_c
++ * (abort, assert) and libdispatch (API misuse). The images are found through the shared cache's own image table, so no
++ * per-build addresses are needed. Runs in the crashing thread, while the task's memory is intact.
++ */
++static void
++vegas26_crash_string(vm_map_t map, uint64_t addr, const char *label, const char *lib, const char *field)
++{
++	enum { V26_TEXT = 1024, V26_PART = 200 };
++	char *text;
++	uint32_t len = 0;
++	if (addr == 0 || (text = kalloc_data(V26_TEXT, Z_WAITOK)) == NULL) {
++		return;
++	}
++	/* Page by page, so a string that ends near the end of its mapping still reads. */
++	while (len < V26_TEXT - 1) {
++		uint64_t at = addr + len;
++		uint32_t n = (uint32_t)(PAGE_SIZE - (at & (PAGE_SIZE - 1)));
++		if (n > V26_TEXT - 1 - len) {
++			n = V26_TEXT - 1 - len;
++		}
++		if (vm_map_read_user(map, (vm_map_address_t)at, text + len, n) != KERN_SUCCESS) {
++			break;
++		}
++		uint32_t end = len + n;
++		while (len < end && text[len] != '\0') {
++			if (text[len] == '\n' || text[len] == '\r') {
++				text[len] = ' ';
++			}
++			len++;
++		}
++		if (len < end) {
++			break;
++		}
++	}
++	text[len] = '\0';
++	for (uint32_t off = 0; off < len; off += V26_PART) {
++		char part[V26_PART + 1];
++		uint32_t n = (len - off < V26_PART) ? len - off : V26_PART;
++		memcpy(part, text + off, n);
++		part[n] = '\0';
++		printf("v26abort %s %s %s%s: %s\n", label, lib, field, off ? "+" : "", part);
++	}
++	kfree_data(text, V26_TEXT);
+ }
++
++void vegas26_crash_annotations(task_t task, const char *label);
++void
++vegas26_crash_annotations(task_t task, const char *label)
++{
++	static const char *const libs[] = {
++		"/usr/lib/libc++abi.dylib",
++		"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
++		"/usr/lib/system/libsystem_c.dylib",
++		"/usr/lib/system/libdispatch.dylib",
++	};
++	static const char *const short_names[] = { "libc++abi", "CoreFoundation", "libsystem_c", "libdispatch" };
++	enum { V26_LIBS = sizeof(libs) / sizeof(libs[0]), V26_CHUNK = 64, V26_CMDS = 16384 };
++	vm_map_t map = task->map;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr == NULL) {
++		return;
++	}
++	uint64_t slide = sr->sr_slide;
++	uint64_t cache = (sr->sr_first_mapping == (mach_vm_offset_t)-1) ? 0 : sr->sr_base_address + sr->sr_first_mapping;
++	vm_shared_region_deallocate(sr);
++	uint8_t hdr[0x1c8];
++	if (cache == 0 || vm_map_read_user(map, (vm_map_address_t)cache, hdr, sizeof(hdr)) != KERN_SUCCESS ||
++	    memcmp(hdr, "dyld_v1", 7) != 0) {
++		printf("v26abort %s: no shared cache header\n", label);
++		return;
++	}
++	uint32_t mapping_offset, images_offset, images_count;
++	memcpy(&mapping_offset, hdr + 0x10, 4);
++	memcpy(&images_offset, hdr + 0x18, 4);
++	memcpy(&images_count, hdr + 0x1c, 4);
++	if (images_offset == 0 && mapping_offset >= 0x1c8) {   /* newer caches: imagesOffset/imagesCount at 0x1c0 */
++		memcpy(&images_offset, hdr + 0x1c0, 4);
++		memcpy(&images_count, hdr + 0x1c4, 4);
++	}
++	if (images_offset == 0 || images_count == 0 || images_count > 16384) {
++		printf("v26abort %s: no image table (%x %u)\n", label, images_offset, images_count);
++		return;
++	}
++	struct v26_image {
++		uint64_t address, mod_time, inode;
++		uint32_t path_offset, pad;
++	};
++	struct v26_image *images = kalloc_data(sizeof(struct v26_image) * V26_CHUNK, Z_WAITOK);
++	uint8_t *cmds = kalloc_data(V26_CMDS, Z_WAITOK);
++	unsigned found = 0;
++	if (images == NULL || cmds == NULL) {
++		goto out;
++	}
++	for (uint32_t first = 0; first < images_count && found < V26_LIBS; first += V26_CHUNK) {
++		uint32_t n = (images_count - first < (uint32_t)V26_CHUNK) ? images_count - first : (uint32_t)V26_CHUNK;
++		if (vm_map_read_user(map, (vm_map_address_t)(cache + images_offset + (uint64_t)first * sizeof(struct v26_image)), images,
++		    n * sizeof(struct v26_image)) != KERN_SUCCESS) {
++			break;
++		}
++		for (uint32_t i = 0; i < n && found < V26_LIBS; i++) {
++			char path[72];
++			if (vm_map_read_user(map, (vm_map_address_t)(cache + images[i].path_offset), path, sizeof(path)) != KERN_SUCCESS) {
++				continue;
++			}
++			path[sizeof(path) - 1] = 0;
++			const char *lib = NULL;
++			for (unsigned l = 0; l < V26_LIBS; l++) {
++				if (strcmp(path, libs[l]) == 0) {
++					lib = short_names[l];
++				}
++			}
++			if (lib == NULL) {
++				continue;
++			}
++			found++;
++			uint64_t image = images[i].address + slide;
++			uint32_t mh[8];
++			if (vm_map_read_user(map, (vm_map_address_t)image, mh, sizeof(mh)) != KERN_SUCCESS || mh[0] != 0xfeedfacf ||
++			    mh[5] > V26_CMDS) {
++				continue;
++			}
++			uint32_t ncmds = mh[4], sizeofcmds = mh[5];
++			if (vm_map_read_user(map, (vm_map_address_t)(image + 32), cmds, sizeofcmds) != KERN_SUCCESS) {
++				continue;
++			}
++			uint32_t off = 0;
++			for (uint32_t c = 0; c < ncmds && off + 8 <= sizeofcmds; c++) {
++				uint32_t cmd, cmdsize, nsects;
++				memcpy(&cmd, cmds + off, 4);
++				memcpy(&cmdsize, cmds + off + 4, 4);
++				if (cmdsize < 8 || off + cmdsize > sizeofcmds) {
++					break;
++				}
++				if (cmd == 0x19 && cmdsize >= 72) {   /* LC_SEGMENT_64; section_64 entries follow, 80 bytes each */
++					memcpy(&nsects, cmds + off + 64, 4);
++					for (uint32_t s = 0; s < nsects && 72 + (s + 1) * 80 <= cmdsize; s++) {
++						const uint8_t *sect = cmds + off + 72 + s * 80;
++						if (strncmp((const char *)sect, "__crash_info", 16) == 0) {
++							uint64_t addr, info[5];
++							memcpy(&addr, sect + 32, 8);
++							if (vm_map_read_user(map, (vm_map_address_t)(addr + slide), info, sizeof(info)) == KERN_SUCCESS) {
++								vegas26_crash_string(map, info[1], label, lib, "message");
++								vegas26_crash_string(map, info[2], label, lib, "signature");
++								vegas26_crash_string(map, info[3], label, lib, "backtrace");
++								vegas26_crash_string(map, info[4], label, lib, "message2");
++							}
++						}
++					}
++				}
++				off += cmdsize;
++			}
++		}
++	}
++out:
++	if (images != NULL) {
++		kfree_data(images, sizeof(struct v26_image) * V26_CHUNK);
++	}
++	if (cmds != NULL) {
++		kfree_data(cmds, V26_CMDS);
++	}
++	printf("v26abort %s: %u of %u libraries checked\n", label, found, (unsigned)V26_LIBS);
++}
++
++/*
++ * vegas26: the throw path of an uncaught exception (EXC_CRASH). Unwinding leaves the frames of the code that threw below the
++ * catching frame, and the short terminate/abort chain overwrites only the top of them, so the stale stack below the crashing
++ * thread's sp still holds their return addresses. Print every 8-byte value there that points into the shared region or the
++ * main executable right after a BL/BLR (arm64, no PAC); the host symbolizes them with the slide.
++ */
++void vegas26_crash_stackscan(task_t task, thread_t thread, const char *label);
++void
++vegas26_crash_stackscan(task_t task, thread_t thread, const char *label)
++{
++	enum { V26_BELOW = 0x8000, V26_ABOVE = 0x2000, V26_MAX = 96 };
++	const arm_saved_state_t *ss = thread->machine.upcb;
++	if (ss == NULL) {
++		return;
++	}
++	uint64_t sp = get_saved_state_sp(ss) & ~7ULL;
++	uint64_t lo = 0, hi = 0;
++	uint32_t slide = 0;
++	vm_shared_region_t sr = vm_shared_region_get(task);
++	if (sr != NULL) {
++		lo = sr->sr_base_address;
++		hi = sr->sr_base_address + sr->sr_size;
++		slide = sr->sr_slide;
++		vm_shared_region_deallocate(sr);
++	}
++	uint64_t exe = (uint64_t)task->mach_header_vm_address, exe_end = exe + 0x1000000;
++	uint64_t *page = kalloc_data(PAGE_SIZE, Z_WAITOK);
++	if (page == NULL) {
++		return;
++	}
++	char line[200];
++	uint32_t used = 0, found = 0;
++	uint64_t last = 0;
++	printf("v26stk %s sp %llx slide %x exe %llx\n", label, sp, slide, exe);
++	uint64_t start = (sp - V26_BELOW) & ~((uint64_t)PAGE_SIZE - 1);
++	for (uint64_t pg = start; pg < sp + V26_ABOVE && found < V26_MAX; pg += PAGE_SIZE) {
++		if (vm_map_read_user(task->map, (vm_map_address_t)pg, page, PAGE_SIZE) != KERN_SUCCESS) {
++			continue;
++		}
++		for (uint32_t i = 0; i < PAGE_SIZE / 8 && found < V26_MAX; i++) {
++			uint64_t v = page[i];
++			if ((v & 3) != 0 || v == last || !((v >= lo && v < hi) || (v >= exe && v < exe_end))) {
++				continue;
++			}
++			uint32_t insn = 0;
++			if (vm_map_read_user(task->map, (vm_map_address_t)(v - 4), &insn, sizeof(insn)) != KERN_SUCCESS) {
++				continue;
++			}
++			if ((insn & 0xFC000000U) != 0x94000000U && (insn & 0xFFFFFC1FU) != 0xD63F0000U) {
++				continue;   /* not after BL / BLR */
++			}
++			last = v;
++			found++;
++			long off = (long)((int64_t)(pg + i * 8) - (int64_t)sp);
++			used += (uint32_t)snprintf(line + used, sizeof(line) - used, " %ld:%llx", off, v);
++			if (used > sizeof(line) - 40) {
++				printf("v26stk %s |%s\n", label, line);
++				used = 0;
++			}
++		}
++	}
++	if (used) {
++		printf("v26stk %s |%s\n", label, line);
++	}
++	kfree_data(page, PAGE_SIZE);
++}

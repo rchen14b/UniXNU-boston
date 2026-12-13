@@ -1,0 +1,15 @@
+vegas26 (8796): the native driver personalities start with ",{", so the last stock entry (IOPanicPlatform) must not end in
+",": with it the table read "},,{" and OSUnserialize failed ("KernelConfigTables syntax error ... near line 1", then the
+IOCatalogue.cpp:121 assertion), first iOS 16 boot 2026-12-11.
+
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -55,7 +55,7 @@
+     "     'IOClass'         = IOPanicPlatform;"
+     "     'IOProviderClass' = IOPlatformExpertDevice;"
+     "     'IOProbeScore'    = 0:32;"
+-    "   },"
++    "   }"
+ #if defined(XNU_NATIVE_AES) && XNU_NATIVE_AES
+     "   ,{"
+     "     'IOClass'         = NativeAES;"

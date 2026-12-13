@@ -1,0 +1,16 @@
+# boston (Moto G Stylus 5G 2024, SM7435) on iOS 16.7.16 (20H392, XNU 8796): bring-up set.
+# CPU, interrupts, timer, PAN, panic region and the prelinked crypto/trust cache paths only; UFS, RamBlock, the GOP
+# display and the key store come back when boston gets its root (see README "Target OS").
+CONFIG_XNU_SOURCE_CORECRYPTO14=y
+CONFIG_XNU_SOURCE_PTHREAD=y
+CONFIG_XNU_ARM_DT_PLATFORM=y
+CONFIG_XNU_ARMCPU=y
+CONFIG_XNU_NATIVE_ARCH_TIMER=y
+CONFIG_XNU_NATIVE_PAN=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_TRUST_CACHE_RUNTIME=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=y
+CONFIG_XNU_CRYPTO_BOOTSTRAP="prelinked"
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/usb-debug/libUsbDebug.a"

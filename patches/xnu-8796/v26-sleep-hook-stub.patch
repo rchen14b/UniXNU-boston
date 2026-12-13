@@ -1,0 +1,23 @@
+Provide a NULL default for arm64_platform_sleep_hook so the prelinked
+ArmCpu kext's reference links. The symbol is declared weak_import in
+drivers/ArmCpu/ArmCpu.cpp:65, which the runtime dynamic loader honours,
+but kext prelink into the kernel image needs a strong definition. Keeping
+it NULL is fine for bring-up: ArmCpu::start checks the pointer and only
+installs its armcpuPlatformSleep handler when platform-sleep is enabled
+by boot args, so a NULL pointer just means platform sleep is a no-op.
+
+A future per-board patch may want to wire this to a real suspend path
+(see sheng-amp.patch in the sheng reference port). For vegas26 at
+bring-up stage we do not exercise sleep.
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -1020,6 +1020,8 @@ cpu_cluster_id(void)
+ 	return getCpuDatap()->cpu_cluster_id;
+ }
+
++void (*arm64_platform_sleep_hook)(boolean_t boot_cpu) = NULL;
++
+ __attribute__((noreturn))
+ void
+ ml_arm_sleep(void)
