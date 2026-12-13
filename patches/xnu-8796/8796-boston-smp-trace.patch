@@ -1,9 +1,48 @@
-boston: trace the non-boot cores' start-up (CPU_ON succeeds, but they never reach ArmCpu initCPU): markers and early exceptions in
-the last page of Motorola's ramoops region (PA 0xAE05F000), written while the MMU is off; USB `smptrace` reads them.
+boston: trace the non-boot cores' start-up, written for the SM7435 SMP bring-up (2026-12-13), which it took from "CPU_ON returns 0
+but no core reaches initCPU" to all eight cores (root causes: 8796-boston-smp-clean-ttep.patch, and armcpu-spi-ipi=0 in board.toml).
+Costs nothing once the cores are up (a few stores per core start; first-interrupt and first-idle marks test one cached byte).
+  - Kept across a reset, in the last page of Motorola's ramoops region (PA 0xAE05F000; USB `smptrace` on the next boot):
+    +32*core: reset vector entered, progress (the last stage below), an early exception with the MMU off (vector, ESR, ELR, FAR);
+    +0x400 + 0x60*core: a core's last SError and its panic (BostonInput.c boston_smp_note); +0x800 + 8*cpu: cpu_start before and
+    after PE_cpu_start (PSCI CPU_ON), with the calling core.
+  - Live, in boston_smp_live (package/BostonInput.c, 128 bytes per core; USB `smp`): stages 1-10 from start.s (reset vector, cpu data
+    found, start_cpu, common_start, the TCR and cpu_ttep the core read with its caches off, MMU on in the V=P map, trampoline, the
+    kernel's address, phystokv), 11-20 arm_init_cpu step by step, 21-28 load_context, processor_start_thread and cpu_machine_init
+    around PE_cpu_machine_init (ArmCpu initCPU), 29 its first idle, 31 its first interrupt, 30 = no cpu data. A non-boot core keeps
+    the low exception vectors through the V=P phase, so a fault there (a bad TTBR1 on the jump to the kernel's address, root cause
+    #1) is recorded instead of looping silently.
 
---- a/osfmk/arm64/start.s	2026-12-12 22:48:39
-+++ b/osfmk/arm64/start.s	2026-12-12 22:48:39
-@@ -145,6 +145,18 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -54,6 +54,27 @@
+ #endif
+ .endmacro
+ 
++/*
++ * boston SMP trace (live): a non-boot core records how far it got in boston_smp_live (package/BostonInput.c), 128 bytes per core
++ * by MPIDR Aff1: +0 the last stage (0xB057nnnn), +64 one byte per stage reached, and the values stored next to the marks below.
++ * adrp gives the array's address in whatever regime the code runs in: PA with the MMU off and in the V=P map, KVA after the
++ * trampoline. The boot CPU reads it live (USB `smp`). Clobbers $1 and $2 (x registers) and $3 (the w form of $1); leaves $2 at
++ * the core's record.
++ */
++.macro BOSTON_SMP_MARK
++	mrs		$1, MPIDR_EL1
++	ubfx	$1, $1, #8, #3
++	adrp	$2, EXT(boston_smp_live)@page
++	add		$2, $2, EXT(boston_smp_live)@pageoff
++	add		$2, $2, $1, lsl #7
++	movz	$3, #($0)
++	movk	$3, #0xB057, lsl #16
++	str		$3, [$2]
++	mov		$3, #1
++	strb	$3, [$2, #(64 + $0)]
++	dsb		sy
++.endmacro
++
+ .macro MSR_TCR_EL1_X1
+ #if defined(KERNEL_INTEGRITY_KTRR)
+ 	mov		x0, x1
+@@ -145,6 +166,19 @@
  	adrp	x19, EXT(ResetHandlerData)@page			// Get address of the reset handler data
  	add		x19, x19, EXT(ResetHandlerData)@pageoff
  	mrs		x15, MPIDR_EL1						// Load MPIDR to get CPU number
@@ -19,124 +58,113 @@ the last page of Motorola's ramoops region (PA 0xAE05F000), written while the MM
 +	movz	w16, #0x0001
 +	movk	w16, #0xB057, lsl #16
 +	str		w16, [x17]
++	BOSTON_SMP_MARK 1, x12, x13, w12
  	and		x0, x15, #0xFFFF					// SM7435: always retain Aff1 physical ID bits
  	ldr		x1, [x19, CPU_DATA_ENTRIES]			// Load start of data entries
  	add		x3, x1, MAX_CPUS * 16				// end addr of data entries = start + (16 * MAX_CPUS)
-@@ -160,6 +172,9 @@
+@@ -160,6 +194,10 @@
  	b.eq	Lskip_cpu_reset_handler				// Not found
  	b		Lcheck_cpu_data_entry	// loop
  Lfound_cpu_data_entry:
 +	movz	w16, #0x0002						// boston SMP trace: cpu data found
 +	movk	w16, #0xB057, lsl #16
 +	str		w16, [x17, #4]
++	BOSTON_SMP_MARK 2, x12, x13, w12
  	adrp	x20, EXT(const_boot_args)@page
  	add		x20, x20, EXT(const_boot_args)@pageoff
  	ldr		x0, [x21, CPU_RESET_HANDLER]		// Call CPU reset handler
-@@ -191,6 +206,9 @@
+@@ -191,6 +229,10 @@
  
  	blr		x0
  Lskip_cpu_reset_handler:
 +	movz	w16, #0x00EE						// boston SMP trace: no cpu data (or a bad handler)
 +	movk	w16, #0xB057, lsl #16
 +	str		w16, [x17, #4]
++	BOSTON_SMP_MARK 30, x12, x13, w12
  	b		.									// Hang if the handler is NULL or returns
  
  	.align 3
-@@ -231,21 +249,93 @@
+@@ -231,22 +273,34 @@
  	.global	EXT(LowExceptionVectorBase)
  LEXT(LowExceptionVectorBase)
  	/* EL1 SP 0 */
-+	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 1) */
-+	mrs		x16, SCTLR_EL1
-+	tbnz	x16, #0, 1f
-+	mrs		x16, MPIDR_EL1
-+	ubfx	x16, x16, #8, #3
-+	movz	x17, #0xAE05, lsl #16
-+	movk	x17, #0xF000
-+	add		x17, x17, x16, lsl #5
-+	movz	w16, #0x0010
-+	movk	w16, #0xB057, lsl #16
-+	str		w16, [x17, #8]
-+	mrs		x16, ESR_EL1
-+	str		w16, [x17, #12]
-+	mrs		x16, ELR_EL1
-+	str		x16, [x17, #16]
-+	mrs		x16, FAR_EL1
-+	str		x16, [x17, #24]
-+1:
- 	b		.
+-	b		.
++	/* boston SMP trace: a non-boot core's early exception (vector id 1), recorded by Lboston_low_exception */
++	movz	w15, #0x0010
++	movk	w15, #0xB057, lsl #16
++	b		Lboston_low_exception
  	.align	7
  	b		.
  	.align	7
  	b		.
  	.align	7
-+	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 3) */
-+	mrs		x16, SCTLR_EL1
-+	tbnz	x16, #0, 1f
-+	mrs		x16, MPIDR_EL1
-+	ubfx	x16, x16, #8, #3
-+	movz	x17, #0xAE05, lsl #16
-+	movk	x17, #0xF000
-+	add		x17, x17, x16, lsl #5
-+	movz	w16, #0x0030
-+	movk	w16, #0xB057, lsl #16
-+	str		w16, [x17, #8]
-+	mrs		x16, ESR_EL1
-+	str		w16, [x17, #12]
-+	mrs		x16, ELR_EL1
-+	str		x16, [x17, #16]
-+	mrs		x16, FAR_EL1
-+	str		x16, [x17, #24]
-+1:
- 	b		.
+-	b		.
++	/* boston SMP trace: a non-boot core's early exception (vector id 3), recorded by Lboston_low_exception */
++	movz	w15, #0x0030
++	movk	w15, #0xB057, lsl #16
++	b		Lboston_low_exception
  	/* EL1 SP1 */
  	.align	7
-+	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 2) */
-+	mrs		x16, SCTLR_EL1
-+	tbnz	x16, #0, 1f
-+	mrs		x16, MPIDR_EL1
-+	ubfx	x16, x16, #8, #3
-+	movz	x17, #0xAE05, lsl #16
-+	movk	x17, #0xF000
-+	add		x17, x17, x16, lsl #5
-+	movz	w16, #0x0020
-+	movk	w16, #0xB057, lsl #16
-+	str		w16, [x17, #8]
-+	mrs		x16, ESR_EL1
-+	str		w16, [x17, #12]
-+	mrs		x16, ELR_EL1
-+	str		x16, [x17, #16]
-+	mrs		x16, FAR_EL1
-+	str		x16, [x17, #24]
-+1:
- 	b		.
+-	b		.
++	/* boston SMP trace: a non-boot core's early exception (vector id 2), recorded by Lboston_low_exception */
++	movz	w15, #0x0020
++	movk	w15, #0xB057, lsl #16
++	b		Lboston_low_exception
  	.align	7
  	b		.
  	.align	7
  	b		.
  	.align	7
-+	/* boston SMP trace: a non-boot core's early exception, while its MMU is off (vector id 4) */
-+	mrs		x16, SCTLR_EL1
-+	tbnz	x16, #0, 1f
-+	mrs		x16, MPIDR_EL1
-+	ubfx	x16, x16, #8, #3
-+	movz	x17, #0xAE05, lsl #16
-+	movk	x17, #0xF000
-+	add		x17, x17, x16, lsl #5
-+	movz	w16, #0x0040
-+	movk	w16, #0xB057, lsl #16
-+	str		w16, [x17, #8]
-+	mrs		x16, ESR_EL1
-+	str		w16, [x17, #12]
-+	mrs		x16, ELR_EL1
-+	str		x16, [x17, #16]
-+	mrs		x16, FAR_EL1
-+	str		x16, [x17, #24]
-+1:
- 	b		.
+-	b		.
++	/* boston SMP trace: a non-boot core's early exception (vector id 4), recorded by Lboston_low_exception */
++	movz	w15, #0x0040
++	movk	w15, #0xB057, lsl #16
++	b		Lboston_low_exception
  	/* EL0 64 */
  	.align	7
-@@ -293,6 +383,14 @@
+ 	b		.
+@@ -265,6 +319,40 @@
+ 	b		.
+ 	.align	7
+ 	b		.
++
++	/*
++	 * boston SMP trace: a non-boot core's early exception, w15 = vector id. With the MMU off it goes to the ramoops page
++	 * (PA 0xAE05F000, kept across a reset: +8 vector, +12 ESR, +16 ELR, +24 FAR); always to the live record
++	 * (boston_smp_live: +32 vector, +36 ESR, +40 ELR, +48 FAR). Then the core stops here.
++	 */
++Lboston_low_exception:
++	mrs		x16, MPIDR_EL1
++	ubfx	x16, x16, #8, #3
++	mrs		x14, SCTLR_EL1
++	tbnz	x14, #0, Lboston_low_exception_live
++	movz	x17, #0xAE05, lsl #16
++	movk	x17, #0xF000
++	add		x17, x17, x16, lsl #5
++	str		w15, [x17, #8]
++	mrs		x14, ESR_EL1
++	str		w14, [x17, #12]
++	mrs		x14, ELR_EL1
++	str		x14, [x17, #16]
++	mrs		x14, FAR_EL1
++	str		x14, [x17, #24]
++Lboston_low_exception_live:
++	adrp	x17, EXT(boston_smp_live)@page
++	add		x17, x17, EXT(boston_smp_live)@pageoff
++	add		x17, x17, x16, lsl #7
++	str		w15, [x17, #32]
++	mrs		x14, ESR_EL1
++	str		w14, [x17, #36]
++	mrs		x14, ELR_EL1
++	str		x14, [x17, #40]
++	mrs		x14, FAR_EL1
++	str		x14, [x17, #48]
++	dsb		sy
++	b		.
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
+@@ -293,6 +381,15 @@
  
  	.align 2
  start_cpu:
@@ -148,6 +176,258 @@ the last page of Motorola's ramoops region (PA 0xAE05F000), written while the MM
 +	movz	w16, #0x0003
 +	movk	w16, #0xB057, lsl #16
 +	str		w16, [x17, #4]
++	BOSTON_SMP_MARK 3, x16, x17, w16
  #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR)
  	// This is done right away in reset vector for pre-KTRR devices
  	// Set low reset vector now that we are in the KTRR-free zone
+@@ -640,6 +737,10 @@
+  *	TPIDRRO_EL0 - CPU number
+  */
+ common_start:
++	cbz		x21, Lboston_cs_boot					// boston SMP trace: common_start (+24 the V=P table root)
++	BOSTON_SMP_MARK 4, x16, x17, w16
++	str		x25, [x17, #24]
++Lboston_cs_boot:
+ 
+ #if HAS_NEX_PG
+ 	mov x19, lr
+@@ -651,6 +752,10 @@
+ 	adrp	x0,     EXT(sysreg_restore)@page		// Load TCR value from the system register restore structure
+ 	add		x0, x0, EXT(sysreg_restore)@pageoff
+ 	ldr		x1, [x0, SR_RESTORE_TCR_EL1]
++	cbz		x21, Lboston_tcr_boot					// boston SMP trace: the TCR this core read with its caches off (+16)
++	BOSTON_SMP_MARK 5, x16, x17, w16
++	str		x1, [x17, #16]
++Lboston_tcr_boot:
+ 	MSR_TCR_EL1_X1
+ 
+ 	/* Set up translation table base registers.
+@@ -724,6 +829,8 @@
+ 	adrp	x0, EXT(cpu_ttep)@page
+ 	add		x0, x0, EXT(cpu_ttep)@pageoff
+ 	ldr		x0, [x0]
++	BOSTON_SMP_MARK 6, x16, x17, w16				// boston SMP trace: the cpu_ttep this core read with its caches off (+8)
++	str		x0, [x17, #8]
+ 	MSR_TTBR1_EL1_X0
+ 1:
+ 
+@@ -741,6 +848,9 @@
+ 	add		x0, x0, EXT(ExceptionVectorsBase)@pageoff
+ 	add		x0, x0, x22									// Convert exception vector address to KVA
+ 	sub		x0, x0, x23
++	cbz		x21, 1f										// boston SMP trace: a non-boot core keeps the low vectors (in the V=P
++	adrp	x0, EXT(LowExceptionVectorBase)@page			// map, they record a fault) until arm_init_tramp runs at its KVA
++	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 1:
+ 	MSR_VBAR_EL1_X0
+ 
+@@ -752,6 +862,9 @@
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
++	cbz		x21, Lboston_mmu_boot					// boston SMP trace: MMU on, running in the V=P map
++	BOSTON_SMP_MARK 7, x16, x17, w16
++Lboston_mmu_boot:
+ 
+ #if !VMAPPLE
+ 	MOV64   x1, SCTLR_EL1_DEFAULT
+@@ -826,6 +939,15 @@
+ 	add		x0, x0, arm_init_tramp@pageoff
+ 	add		x0, x0, x22
+ 	sub		x0, x0, x23
++	BOSTON_SMP_MARK 8, x16, x17, w16				// boston SMP trace: the trampoline's KVA (+56), TTBR1 (+96), TCR (+104),
++	str		x0, [x17, #56]							// SCTLR (+120) as this core has them
++	mrs		x16, TTBR1_EL1
++	str		x16, [x17, #96]
++	mrs		x16, TCR_EL1
++	str		x16, [x17, #104]
++	mrs		x16, SCTLR_EL1
++	str		x16, [x17, #120]
++	dsb		sy
+ 
+ 	// Branch to the trampoline
+ 	br		x0
+@@ -867,10 +989,17 @@
+ 	 */
+ 
+ 
++	BOSTON_SMP_MARK 9, x16, x17, w16				// boston SMP trace: running at the kernel's address; its own vectors now
++	adrp	x16, EXT(ExceptionVectorsBase)@page
++	add		x16, x16, EXT(ExceptionVectorsBase)@pageoff
++	msr		VBAR_EL1, x16
++	isb		sy
+ 	mov		x19, lr
+ 	// Convert CPU data PA to VA and set as first argument
+ 	mov		x0, x21
+ 	bl		EXT(phystokv)
++	BOSTON_SMP_MARK 10, x16, x17, w16				// boston SMP trace: the cpu data's KVA (+112)
++	str		x0, [x17, #112]
+ 
+ 	mov		lr, x19
+ 
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -674,6 +674,10 @@
+ arm_init_cpu(
+ 	cpu_data_t      *cpu_data_ptr)
+ {
++	/* boston SMP trace: stages 11-20 of a core's start-up (package/BostonInput.c, USB `smp`) */
++	extern void boston_smp_mark(unsigned int stage);
++
++	boston_smp_mark(11);
+ #if __ARM_PAN_AVAILABLE__
+ 	__builtin_arm_wsr("pan", 1);
+ #endif
+@@ -687,6 +691,7 @@
+ 
+ 
+ 	machine_set_current_thread(cpu_data_ptr->cpu_active_thread);
++	boston_smp_mark(12);
+ 
+ #if APPLE_ARM64_ARCH_FAMILY
+ 	configure_late_apple_regs();
+@@ -721,10 +726,13 @@
+ 	pmap_clear_user_ttb();
+ 	flush_mmu_tlb();
+ #endif
++	boston_smp_mark(13);
+ 
+ 	cpu_machine_idle_init(FALSE);
++	boston_smp_mark(14);
+ 
+ 	cpu_init();
++	boston_smp_mark(15);
+ 
+ #ifdef  APPLETYPHOON
+ 	if ((cpus_defeatures & (0xF << 4 * cpu_data_ptr->cpu_number)) != 0) {
+@@ -735,6 +743,7 @@
+ 	 * drivers use mach_absolute_time() to implement rate control
+ 	 */
+ 	cpu_timebase_init(FALSE);
++	boston_smp_mark(16);
+ 
+ #if KPERF
+ 	/* kptimer_curcpu_up() must be called after cpu_timebase_init */
+@@ -754,10 +763,13 @@
+ 		commpage_update_timebase();
+ 	}
+ 	PE_init_cpu();
++	boston_smp_mark(17);
+ 
+ 	fiq_context_init(TRUE);
++	boston_smp_mark(18);
+ 	cpu_data_ptr->rtcPop = EndOfAllTime;
+ 	timer_resync_deadlines();
++	boston_smp_mark(19);
+ 
+ 	processor_t processor = PERCPU_GET_RELATIVE(processor, cpu_data, cpu_data_ptr);
+ 	bool should_kprintf = processor_should_kprintf(processor, true);
+@@ -794,7 +806,7 @@
+ 	}
+ #endif
+ 
+-
++	boston_smp_mark(20);
+ 	slave_main(NULL);
+ }
+ 
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -877,8 +877,11 @@
+ {
+ 	processor_t             processor = current_processor();
+ 	thread_t                self = current_thread();
++	extern void boston_smp_mark(unsigned int stage);        /* boston SMP trace (package/BostonInput.c) */
+ 
++	boston_smp_mark(24);
+ 	slave_machine_init(machine_param);
++	boston_smp_mark(28);
+ 
+ 	/*
+ 	 *	If running the idle processor thread,
+@@ -904,6 +907,9 @@
+ 	thread_t                thread)
+ {
+ 	processor_t             processor = current_processor();
++	extern void boston_smp_mark(unsigned int stage);        /* boston SMP trace (package/BostonInput.c) */
++
++	boston_smp_mark(21);
+ 
+ 
+ #define load_context_kprintf(x...) /* kprintf("load_context: " x) */
+@@ -951,6 +957,7 @@
+ 	processor->deadline = UINT64_MAX;
+ 	thread->last_processor = processor;
+ 	processor_up(processor);
++	boston_smp_mark(22);
+ 	struct recount_snap snap = { 0 };
+ 	recount_snapshot(&snap);
+ 	processor->last_dispatch = snap.rsn_time_mach;
+@@ -962,6 +969,7 @@
+ 	PMAP_ACTIVATE_USER(thread, processor->cpu_id);
+ 
+ 	load_context_kprintf("machine_load_context\n");
++	boston_smp_mark(23);
+ 
+ #if KASAN_TBI
+ 	__asan_handle_no_return();
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -690,10 +690,14 @@
+ 	}
+ 
+ 	/* Note: this calls IOCPURunPlatformActiveActions when resuming on boot cpu */
++	extern void boston_smp_mark(unsigned int stage);        /* boston SMP trace (package/BostonInput.c) */
++	boston_smp_mark(25);
+ 	PE_cpu_machine_init(cpu_data_ptr->cpu_id, !started);
++	boston_smp_mark(26);
+ 
+ 	cpu_data_ptr->cpu_flags |= StartedState;
+ 	ml_init_interrupt();
++	boston_smp_mark(27);
+ }
+ 
+ processor_t
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -487,6 +487,9 @@
+ 	cpu_data_t     *cpu_data_ptr = getCpuDatap();
+ 	uint64_t        new_idle_timeout_ticks = 0x0ULL, lastPop;
+ 	bool idle_disallowed = false;
++	extern void boston_smp_mark_once(unsigned int stage);   /* boston SMP trace: a core's first idle */
++
++	boston_smp_mark_once(29);
+ 
+ 	if (__improbable((!idle_enable))) {
+ 		idle_disallowed = true;
+@@ -950,7 +953,10 @@
+ 			break;
+ 		}
+ #endif
++		extern void boston_smp_cpu_start(int cpu, int after);  /* boston SMP trace: who starts which core, and does it return */
++		boston_smp_cpu_start(cpu, 0);
+ 		(void) PE_cpu_start(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
++		boston_smp_cpu_start(cpu, 1);
+ 	}
+ 
+ 	return KERN_SUCCESS;
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1890,6 +1890,8 @@
+ sleh_irq(arm_saved_state_t *state)
+ {
+ 	cpu_data_t * cdp __unused             = getCpuDatap();
++	extern void boston_smp_mark_once(unsigned int stage);   /* boston SMP trace: a core's first interrupt */
++	boston_smp_mark_once(31);
+ #if MACH_ASSERT
+ 	int preemption_level = sleh_get_preemption_level();
+ #endif
+@@ -2025,6 +2027,8 @@
+ void
+ sleh_serror(arm_context_t *context, uint32_t esr, vm_offset_t far)
+ {
++	extern int boston_smp_note(unsigned kind, uint64_t a, uint64_t b, uint64_t c);   /* boston SMP trace (package/BostonInput.c) */
++	boston_smp_note(6, esr, get_saved_state_pc(&context->ss), far);
+ 	task_vtimer_check(current_thread());
+ 
+ 	KDBG_RELEASE(MACHDBG_CODE(DBG_MACH_EXCP_SERR_ARM, 0) | DBG_FUNC_START,

@@ -35,6 +35,10 @@ extern "C" volatile uint32_t armcpu_smp_mpidr[8] __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_smp_seen_mpidr[8] __attribute__((weak_import));
 extern "C" volatile uint32_t armcpu_smp_fail[8] __attribute__((weak_import));
 extern "C" volatile int32_t armcpu_smp_psci_rc[8] __attribute__((weak_import));
+// boston SMP trace, live (package/BostonInput.c, patches/xnu-8796/8796-boston-smp-trace.patch); the boot CPU's own values to compare
+extern "C" unsigned boston_smp_live_row(unsigned core, char *row, unsigned size);
+extern "C" unsigned long long cpu_ttep;
+extern "C" unsigned long long sysreg_restore;
 extern "C" {
 extern unsigned int vm_page_free_count;
 extern int nprocs;
@@ -561,6 +565,45 @@ static void replayRamoops(TerminalSession &s, bool currentBootOnly) {
     s.reply.writeStr("\r\n[usb] === ruan ramoops replay end ===\r\n");
 }
 
+// boston: `replay.prev` sends the previous boot's part of the ring (between the last two "boot_progress_init" markers), its end
+// first if it does not all fit: after a crash that reset the phone, those are the crashed boot's last lines.
+static void replayRamoopsPrevious(TerminalSession &s) {
+    if (!s.ramoops) return;
+    volatile const uint32_t *hdr = reinterpret_cast<volatile const uint32_t *>(s.ramoops);
+    const uint32_t sig = hdr[0], start = hdr[1], size = hdr[2];
+    if (sig != J716F_RAMOOPS_SIG || start >= J716F_RAMOOPS_DATA || size > J716F_RAMOOPS_DATA || size == 0u) return;
+    const volatile uint8_t *ring = s.ramoops + J716F_RAMOOPS_HEAD;
+    const uint32_t oldest = (size < J716F_RAMOOPS_DATA) ? 0u : start;
+    static const char kMarker[] = "boot_progress_init";
+    const uint32_t mLen = sizeof(kMarker) - 1u;
+    uint32_t found[2] = {0u, 0u};
+    unsigned matches = 0;
+    for (uint32_t pos = size; pos >= mLen && matches < 2; --pos) {
+        const uint32_t base = pos - mLen;
+        bool match = true;
+        for (uint32_t k = 0; k < mLen; ++k) {
+            if (ring[(oldest + base + k) % J716F_RAMOOPS_DATA] != static_cast<uint8_t>(kMarker[k])) { match = false; break; }
+        }
+        if (match) {
+            found[matches++] = base > 6u ? base - 6u : 0u;
+            pos = base + 1u;      // continue below this marker
+        }
+        if (pos <= mLen) break;
+    }
+    char line[160];
+    const uint32_t end = matches >= 1 ? found[0] : size;
+    uint32_t begin = matches >= 2 ? found[1] : 0u;
+    snprintf(line, sizeof(line), "\r\n[usb] === previous boot: ring bytes %u..%u of %u (markers found %u) ===\r\n", begin, end, size, matches);
+    s.reply.writeStr(line);
+    const uint32_t room = s.reply.freeBytes() > 1024u ? s.reply.freeBytes() - 1024u : 0u;
+    if (end - begin > room) begin = end - room;
+    for (uint32_t i = begin; i < end; ++i) {
+        const uint8_t ch = ring[(oldest + i) % J716F_RAMOOPS_DATA];
+        (void)s.reply.write(&ch, 1u);
+    }
+    s.reply.writeStr("\r\n[usb] === previous boot end ===\r\n");
+}
+
 static unsigned gRebootAllowed = 1;   // boston: on unless ruan-usbdbg-reboot=0
 
 #include "UsbDebugGpu.h"   // ruan: the gpu command (gpu-dev stage S1)
@@ -890,6 +933,28 @@ static void handleCommand(TerminalSession &s, const char *raw) {
                          i, w[0], w[1], w[2], w[3], w[5], w[4], w[7], w[6]);
                 s.reply.writeStr(buf);
             }
+            // +0x400 + 0x60 * core: what each core did last (BostonInput.c boston_smp_note)
+            for (unsigned i = 0; i < 8; i++) {
+                const volatile uint32_t *n = reinterpret_cast<const volatile uint32_t *>(trace + 0x400 + 0x60 * i);
+                if (n[0] == 0 && n[1] == 0 && n[2] == 0 && n[8] == 0 && n[10] == 0) continue;
+                char text[49];
+                for (unsigned w = 0; w < 12; w++) {
+                    const uint32_t word = n[12 + w];
+                    for (unsigned k = 0; k < 4; k++) {
+                        const char ch = static_cast<char>((word >> (8 * k)) & 0xff);
+                        text[w * 4 + k] = (ch >= 0x20 && ch < 0x7f) ? ch : (ch == 0 ? 0 : '?');
+                    }
+                }
+                text[48] = 0;
+                snprintf(buf, sizeof(buf), "[usb] SMPNOTE: core %u irq %u fiq %u exc %u (kind %u esr %08x elr %08x%08x far %08x%08x) idle %u panic %08x \"%s\"\r\n",
+                         i, n[0], n[1], n[2], n[11], n[3], n[5], n[4], n[7], n[6], n[8], n[10], n[10] == 0xB057DEADu ? text : "");
+                s.reply.writeStr(buf);
+            }
+            // +0x800: cpu_start around PE_cpu_start (BostonInput.c boston_smp_cpu_start): before 0xB0571C<caller><cpu>, after 0xB05712..
+            const volatile uint32_t *st = reinterpret_cast<const volatile uint32_t *>(trace + 0x800);
+            snprintf(buf, sizeof(buf), "[usb] SMPTRACE: cpu_start before/after: 1 %08x/%08x 2 %08x/%08x 3 %08x/%08x 4 %08x/%08x 5 %08x/%08x 6 %08x/%08x 7 %08x/%08x\r\n",
+                     st[2], st[3], st[4], st[5], st[6], st[7], st[8], st[9], st[10], st[11], st[12], st[13], st[14], st[15]);
+            s.reply.writeStr(buf);
         }
     } else if (strEq(raw, "smp")) {
         if (&armcpu_smp_step && &armcpu_smp_psci_rc) {
@@ -900,6 +965,23 @@ static void handleCommand(TerminalSession &s, const char *raw) {
                 snprintf(buf, sizeof(buf), "[usb] SMP: cpu %u step %u psci %d fail %x mpidr %x seen %x\r\n", i, armcpu_smp_step[i],
                          armcpu_smp_psci_rc[i], armcpu_smp_fail[i], armcpu_smp_mpidr[i], armcpu_smp_seen_mpidr[i]);
                 s.reply.writeStr(buf);
+            }
+            {
+                uint64_t tcr, ttbr1, sctlr, vbar;
+                __asm__ volatile ("mrs %0, tcr_el1" : "=r"(tcr));
+                __asm__ volatile ("mrs %0, ttbr1_el1" : "=r"(ttbr1));
+                __asm__ volatile ("mrs %0, sctlr_el1" : "=r"(sctlr));
+                __asm__ volatile ("mrs %0, vbar_el1" : "=r"(vbar));
+                snprintf(buf, sizeof(buf), "[usb] SMP: boot cpu cpu_ttep %llx sysreg_restore.tcr %llx | tcr %llx ttbr1 %llx sctlr %llx vbar %llx\r\n",
+                         cpu_ttep, sysreg_restore, tcr, ttbr1, sctlr, vbar);
+                s.reply.writeStr(buf);
+            }
+            char row[420];
+            for (unsigned i = 1; i < 8; i++) {
+                if (boston_smp_live_row(i, row, sizeof(row)) != 0) {
+                    snprintf(buf, sizeof(buf), "[usb] SMPLIVE: %s\r\n", row);
+                    s.reply.writeStr(buf);
+                }
             }
         } else {
             s.reply.writeStr("[usb] SMP: ArmCpu record not linked\r\n");
@@ -970,6 +1052,8 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         s.reply.writeStr(buf);
     } else if (strEq(raw, "replay")) {
         replayRamoops(s, false);
+    } else if (strEq(raw, "replay.prev")) {
+        replayRamoopsPrevious(s);
     } else if (strEq(raw, "screen.snapshot")) {
         (void)usbCaptureAndQueueGsc1(s.screen, s.reply, true);
     } else if (strEq(raw, "screen.start")) {

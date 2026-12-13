@@ -1,0 +1,28 @@
+boston: the panic log and kdb_printf output (debug_putc) also go to the RAM log in Motorola's ramoops region (package/BostonInput.c,
+boston_ramlog_putc), so a panic that resets the phone can be read on the next boot (USB `replay.prev`). Before this the RAM log
+only had the kernel log (log_putc_locked); a panic prints through kdb_printf/paniclog and did not show up there.
+panic_trap_to_debugger also notes which core panicked and the start of its format string (package/BostonInput.c boston_smp_note).
+
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1068,6 +1068,9 @@
+     uint64_t panic_options_mask, void *panic_data_ptr, unsigned long panic_caller)
+ {
+ #pragma clang diagnostic pop
++	/* boston: which core entered panic, and the start of its format string, kept across the reset (package/BostonInput.c) */
++	extern int boston_smp_note(unsigned kind, uint64_t a, uint64_t b, uint64_t c);
++	boston_smp_note(5, (uint64_t)panic_format_str, 0, 0);
+ 
+ #if defined(__x86_64__) && (DEVELOPMENT || DEBUG)
+ 	read_lbr();
+@@ -1646,6 +1649,10 @@
+ void
+ debug_putc(char c)
+ {
++	/* boston: the panic log and kdb_printf output also go to the RAM log (package/BostonInput.c), which survives the reset */
++	extern void boston_ramlog_putc(char c);
++
++	boston_ramlog_putc(c);
+ 	if ((debug_buf_size != 0) &&
+ 	    ((debug_buf_ptr - debug_buf_base) < (int)debug_buf_size)) {
+ 		*debug_buf_ptr = c;

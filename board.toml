@@ -277,13 +277,16 @@ text_fixups = ["dyld_shared_cache_arm64.09,6906eb8,0000805201000014,c0035fd60100
 # Kept under 608 bytes: XNU 8796 reads boot_args.CommandLine[608].
 kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic",
   # (-v draws nothing on boston's screen; a crash before the USB link is read back from the RAM log instead: `replay` after the
-  # phone comes back in fastboot, patches/xnu-8796/8796-boston-early-ramlog.patch.) All eight CPUs: smp=1 (ArmCpu starts the secondaries through PSCI) with dizi's IPI routing under the same hypervisor (SPIs and
-  # self-IPIs). NO cpus=8: on XNU 8796 it hangs before bsd_init (boston twice on 2026-12-12, and the G Power 2026 on 2026-12-11,
-  # whose smp=1 alone brings up cpus 1-7). patches/xnu-8796/sm7435-smp-secondary.patch + 8796-boston-clusters.patch,
-  # dts/boston.dts one cluster.
-  # SMP is OFF in the committed build (smp=0) until the secondaries come up (2026-12-12 night, see docs below): with smp=1 the
-  # cores get CPU_ON (PSCI 0) but never reach ArmCpu initCPU, and the boot resets ~70 s in. USB `smp` / `smptrace` show where.
-  "smp=0", "armcpu-spi-ipi=1", "armcpu-self-ipi=1",
+  # phone comes back in fastboot, patches/xnu-8796/8796-boston-early-ramlog.patch.)
+  # All eight CPUs (2026-12-13): smp=1, ArmCpu starts cores 1-7 through PSCI CPU_ON (patches/xnu-8796/sm7435-smp-secondary.patch,
+  # 8796-boston-clusters.patch, dts/boston.dts one cluster). Two root causes stood between CPU_ON and a running core:
+  #  1. each core read cpu_ttep (its TTBR1) as 0 with its caches off: 8796-boston-smp-clean-ttep.patch writes it back first;
+  #  2. armcpu-spi-ipi=1 (dizi's IPIs as software-pended SPIs 1008+core) stops the whole SoC under boston's hypervisor about
+  #     0.2 ms after a core takes its first one (even with only core 1 started, smpmax=2). armcpu-spi-ipi=0 = plain GICv3 SGIs,
+  #     as Linux uses on this phone: IPIs are taken (101343 sent / 101327 taken with 2 cores).
+  # NO cpus=8: on XNU 8796 it hangs before bsd_init (boston and the G Power 2026). USB `smp` / `smptrace` show each core's start-up
+  # (8796-boston-smp-trace.patch); smpmax=N (8796-boston-smpmax.patch) starts only cores 0..N-1.
+  "smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1",
   # diag=1: ArmCpu's per-core rows in the USB terminal's `cpu` (start-up step, PSCI result, timer and IPI counts).
   "diag=1",
   # (Off for room: v26-proctrace=1, every exec/exit in the log; boston-hb=5, a heartbeat line every 5 s from package/UsbDebugCdc.cpp.

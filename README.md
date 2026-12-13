@@ -19,8 +19,10 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Hardware inventory from Android (DTB, memory map, panel, touch, PMIC, UFS) | done, see [docs/boston-inventory.md](docs/boston-inventory.md) |
 | UEFI (Mu-Silicium `bostonPkg`, from `diziPkg`) booted with `fastboot boot` | **works** (2026-12-12), see [uefi-boston](https://github.com/rchen14b/uefi-boston) |
 | UniXNU menu → DarwinBoot → XNU entry → `arm_init`, VM, IOKit, AMFI | **works** with dizi's 2026-11-14 payload: stops at `Failed to mount root device`, as on dizi |
-| Our own iOS 16 payload (XNU 8796, board config for boston), UFS root on `userdata` (LUN 4) | next |
-| Display, input, userspace | not started |
+| Our own iOS 16 payload (XNU 8796, board config for boston), UFS root on `userdata` (LUN 4) | **works** (2026-12-12): SpringBoard, lock screen and home screen |
+| Display (GOP framebuffer), touch (GT9916, its firmware loaded at boot), power and volume keys | **works** (2026-12-12) |
+| All 8 CPU cores (`smp=1`) | **works** (2026-12-13): `cpu_ttep` written back to memory before CPU_ON, and plain GICv3 SGIs for IPIs (`armcpu-spi-ipi=0`); see the SMP notes in [board.toml](board.toml) |
+| Battery, GPU acceleration, Wi-Fi, Bluetooth, cellular | not yet |
 
 What differs from dizi, to be measured on the phone first:
 - **Bootloader.** Motorola ABL (MBM 3.0) instead of Xiaomi's. The stock image format is the same as dizi's (boot.img

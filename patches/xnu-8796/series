@@ -107,5 +107,11 @@ sm7435-virtual-timer-only.patch
 # SMP (SM7435 patch from UniXNU-sm7435-common; applies to 8796 unchanged) and two clusters for XNU 8796
 sm7435-smp-secondary.patch
 8796-boston-clusters.patch
+# boston: cpu_ttep / sysreg_restore written back to memory before CPU_ON (the new core reads them with its caches off)
+8796-boston-smp-clean-ttep.patch
+# boston bring-up: smpmax=N starts only cores 0..N-1 (default all)
+8796-boston-smpmax.patch
 # boston: where the non-boot cores stop (markers at PA 0xAE05F000 while the MMU is off; USB `smptrace`)
 8796-boston-smp-trace.patch
+# boston: panic output (debug_putc) mirrored to the RAM log too
+8796-boston-panic-ramlog.patch

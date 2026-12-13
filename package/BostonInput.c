@@ -177,6 +177,182 @@ static volatile uint8_t *ramlog_ring;
 void boston_ramlog_putc(char c);
 void boston_early_init(void);
 
+/*
+ * boston SMP trace, live (patches/xnu-8796/8796-boston-smp-trace.patch): how far each non-boot core got, 128 bytes per core by
+ * MPIDR Aff1, on cache lines of their own. start.s writes stages 1-10 (with the MMU off, in the V=P map and at the kernel's
+ * address), arm_init_cpu stages 11-20 through boston_smp_mark(), the low exception vectors a fault:
+ *   +0 last stage (0xB057nnnn)   +8 cpu_ttep as read with caches off   +16 TCR as read   +24 V=P table root
+ *   +32 exception vector id, +36 ESR, +40 ELR, +48 FAR   +56 trampoline KVA   +64 one byte per stage reached (0-31)
+ *   +96 TTBR1, +104 TCR, +120 SCTLR at the trampoline   +112 the cpu data's KVA
+ * A core writes its record with its caches off first, so the boot CPU must hold no dirty line of it: boston_early_init pushes the
+ * zeroed array out of the caches before IOKit starts any core, and the boot CPU never writes it again (it only cleans and
+ * invalidates before reading, boston_smp_live_row).
+ */
+#define SMP_LIVE_STRIDE 128u
+__attribute__((aligned(SMP_LIVE_STRIDE))) volatile uint8_t boston_smp_live[8 * SMP_LIVE_STRIDE];
+/* the ramoops trace page (smp=1 boots only): boston_smp_mark also puts the stage at +4 of the core's 32 bytes, kept across a reset */
+static volatile uint32_t *smp_trace_page;
+
+void boston_smp_mark(unsigned int stage);
+unsigned boston_smp_live_row(unsigned core, char *row, unsigned size);
+
+static void
+smp_live_flush(void)
+{
+	for (uintptr_t a = (uintptr_t)boston_smp_live; a < (uintptr_t)boston_smp_live + sizeof(boston_smp_live); a += 64) {
+		__asm__ volatile ("dc civac, %0" :: "r" (a) : "memory");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+void
+boston_smp_mark(unsigned int stage)
+{
+	uint64_t mpidr;
+	volatile uint8_t *r;
+
+	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+	r = &boston_smp_live[((mpidr >> 8) & 7) * SMP_LIVE_STRIDE];
+	*(volatile uint32_t *)r = 0xB0570000u | stage;
+	r[64 + (stage & 31)] = 1;
+	if (smp_trace_page != NULL) {
+		smp_trace_page[((mpidr >> 8) & 7) * 8 + 1] = 0xB0570000u | stage;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/* For hot paths (idle, interrupts): only the first time this core reaches the stage. */
+void boston_smp_mark_once(unsigned int stage);
+void
+boston_smp_mark_once(unsigned int stage)
+{
+	uint64_t mpidr;
+
+	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+	if (boston_smp_live[((mpidr >> 8) & 7) * SMP_LIVE_STRIDE + 64 + (stage & 31)] == 0) {
+		boston_smp_mark(stage);
+	}
+}
+
+/*
+ * cpu_start (osfmk/arm64/cpu.c) around PE_cpu_start (ArmCpu::startCPU, PSCI CPU_ON): ramoops trace page +0x800 + 8 * cpu,
+ * +0 0xB0571Ccn before (C = the calling core's MPIDR Aff1, n = the core being started), +4 0xB05712cn after it returned.
+ */
+void boston_smp_cpu_start(int cpu, int after);
+void
+boston_smp_cpu_start(int cpu, int after)
+{
+	uint64_t mpidr;
+	uint32_t caller;
+
+	if (smp_trace_page == NULL || cpu < 0 || cpu >= 8) {
+		return;
+	}
+	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+	caller = (uint32_t)((mpidr >> 8) & 7);
+	smp_trace_page[0x800 / 4 + 2 * cpu + (after ? 1 : 0)] = (after ? 0xB0571200u : 0xB0571C00u) | (caller << 4) | (uint32_t)cpu;
+	__asm__ volatile ("dsb sy" ::: "memory");
+}
+
+/*
+ * What each core did last, kept across a reset: ramoops trace page +0x400 + 0x60 * core (u32 words): [0] IRQs, [1] FIQs,
+ * [2] synchronous exceptions + SErrors, [3] last ESR, [4..5] its ELR, [6..7] its FAR, [8] idle entries, [10] 0xB057DEAD once the
+ * core entered panic, [11] kind of the last exception (3 sync, 6 SError), [12..23] the panic format string's first 48 bytes.
+ * Called from sleh_serror (8796-boston-smp-trace.patch) and panic_trap_to_debugger (8796-boston-panic-ramlog.patch). The IRQ, FIQ,
+ * synchronous-exception and idle kinds were hooked from sleh_irq/sleh_fiq/sleh_synchronous/cpu_idle for the 2026-12-13 bring-up
+ * (one device write per syscall, so not in the default build); add those calls back to see what a core did last before a hang.
+ */
+int boston_smp_note(unsigned kind, uint64_t a, uint64_t b, uint64_t c);
+static uint32_t note_count[8][4];
+int
+boston_smp_note(unsigned kind, uint64_t a, uint64_t b, uint64_t c)
+{
+	volatile uint32_t *n;
+	uint64_t mpidr;
+	unsigned core;
+
+	if (smp_trace_page == NULL) {
+		return 0;
+	}
+	__asm__ volatile ("mrs %0, mpidr_el1" : "=r" (mpidr));
+	core = (unsigned)((mpidr >> 8) & 7);
+	n = smp_trace_page + (0x400 + 0x60 * core) / 4;
+	switch (kind) {
+	case 1:
+		n[0] = ++note_count[core][0];
+		break;
+	case 2:
+		n[1] = ++note_count[core][1];
+		break;
+	case 3:
+	case 6:
+		n[2] = ++note_count[core][2];
+		n[3] = (uint32_t)a;
+		n[4] = (uint32_t)b;
+		n[5] = (uint32_t)(b >> 32);
+		n[6] = (uint32_t)c;
+		n[7] = (uint32_t)(c >> 32);
+		n[11] = kind;
+		break;
+	case 4:
+		n[8] = ++note_count[core][3];
+		break;
+	case 5: {
+		const char *str = (const char *)a;
+		n[10] = 0xB057DEADu;
+		for (unsigned w = 0; w < 12; w++) {
+			uint32_t word = 0;
+			for (unsigned k = 0; k < 4; k++) {
+				char ch = str ? str[w * 4 + k] : 0;
+				if (ch == 0) {
+					str = NULL;
+					ch = 0;
+				}
+				word |= (uint32_t)(uint8_t)ch << (8 * k);
+			}
+			n[12 + w] = word;
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return 0;
+}
+
+unsigned
+boston_smp_live_row(unsigned core, char *row, unsigned size)
+{
+	const volatile uint8_t *r;
+	char stages[33];
+	uint32_t mask = 0;
+
+	if (core >= 8 || row == NULL || size == 0) {
+		return 0;
+	}
+	smp_live_flush();
+	r = &boston_smp_live[core * SMP_LIVE_STRIDE];
+	for (unsigned s = 0; s < 32; s++) {
+		stages[s] = r[64 + s] ? (char)('a' + (s % 26)) : '.';
+		if (r[64 + s]) {
+			mask |= 1u << s;
+		}
+	}
+	stages[32] = 0;
+	return (unsigned)snprintf(row, size,
+	           "core %u last %08x stages %08x ttep %llx tcr %llx vp %llx | exc %08x esr %08x elr %llx far %llx | tramp %llx "
+	           "ttbr1 %llx tcr %llx sctlr %llx cpudata %llx",
+	           core, *(const volatile uint32_t *)r, mask,
+	           *(const volatile unsigned long long *)(r + 8), *(const volatile unsigned long long *)(r + 16),
+	           *(const volatile unsigned long long *)(r + 24),
+	           *(const volatile uint32_t *)(r + 32), *(const volatile uint32_t *)(r + 36),
+	           *(const volatile unsigned long long *)(r + 40), *(const volatile unsigned long long *)(r + 48),
+	           *(const volatile unsigned long long *)(r + 56),
+	           *(const volatile unsigned long long *)(r + 96), *(const volatile unsigned long long *)(r + 104),
+	           *(const volatile unsigned long long *)(r + 120), *(const volatile unsigned long long *)(r + 112));
+}
+
 /* Called under the kernel log's lock (log_putc_locked), so one writer at a time. */
 void
 boston_ramlog_putc(char c)
@@ -209,6 +385,7 @@ boston_early_init(void)
 	if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) {
 		return;
 	}
+	smp_live_flush();       /* the zeroed live SMP record goes to memory before any core writes it with its caches off */
 	map = ml_io_map(RAMLOG_PHYS, RAMLOG_SIZE);
 	if (map) {
 		volatile uint32_t *h = (volatile uint32_t *)map;
@@ -239,6 +416,7 @@ boston_early_init(void)
 				((volatile uint32_t *)trace)[i] = 0;
 			}
 			__asm__ volatile ("dsb sy" ::: "memory");
+			smp_trace_page = (volatile uint32_t *)trace;
 		}
 	}
 	PE_parse_boot_argn("boston-reset-fastboot", &fastboot, sizeof(fastboot));

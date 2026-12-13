@@ -1,0 +1,22 @@
+boston (SM7435): write cpu_ttep and sysreg_restore back to memory before a core is started. start.s reads both with the new
+core's MMU and caches off (common_start: TCR from sysreg_restore, TTBR1 from cpu_ttep), but XNU only cleans the core's cpu data
+and ArmCpu the reset vector, ResetHandlerData and the boot arguments. On boston every core read cpu_ttep as 0 (the boot CPU's is
+0xc4985000), set TTBR1 to 0 and took an instruction abort on its jump to arm_init_tramp's kernel address, so none reached
+arm_init_cpu (8796-boston-smp-trace.patch, 2026-12-13).
+
+--- a/osfmk/arm64/cpu.c
++++ b/osfmk/arm64/cpu.c
+@@ -922,6 +922,13 @@
+ 
+ 		flush_dcache((vm_offset_t)&CpuDataEntries[cpu], sizeof(cpu_data_entry_t), FALSE);
+ 		flush_dcache((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t), FALSE);
++		/*
++		 * boston (SM7435): start.s also reads cpu_ttep (the kernel's TTBR1) and sysreg_restore (TCR) while the new core's MMU
++		 * and caches are off. The boot CPU wrote both with caches on, and on this SoC that line is not in memory by now: every
++		 * core read cpu_ttep as 0, set TTBR1 to 0 and faulted on its jump to the kernel's address (2026-12-13, USB `smp`).
++		 */
++		flush_dcache((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep), FALSE);
++		flush_dcache((vm_offset_t)&sysreg_restore, sizeof(sysreg_restore), FALSE);
+ #if defined(KERNEL_INTEGRITY_CTRR)
+ 
+ 		/* First CPU being started within a cluster goes ahead to lock CTRR for cluster;

@@ -1,0 +1,21 @@
+boston (bring-up): smpmax=N starts only cores 0..N-1; the others are never sent PSCI CPU_ON and XNU runs without them. Used on
+2026-12-13 to show that one running secondary was enough to stop the SoC (the SPI IPIs, now armcpu-spi-ipi=0). Default: all cores.
+
+--- a/iokit/Kernel/IOCPU.cpp
++++ b/iokit/Kernel/IOCPU.cpp
+@@ -95,6 +95,15 @@
+ 	if (targetCPU == NULL) {
+ 		return KERN_FAILURE;
+ 	}
++	/* boston bring-up: smpmax=N leaves cores N and up off (never CPU_ON'd; XNU runs without them). Default: all cores. */
++	static int smpMax = -1;
++	if (smpMax < 0) {
++		int value = 0;
++		smpMax = PE_parse_boot_argn("smpmax", &value, sizeof(value)) && value > 0 ? value : 0x7fffffff;
++	}
++	if (targetCPU->getCPUNumber() >= smpMax) {
++		return KERN_SUCCESS;
++	}
+ 	return targetCPU->startCPU(start_paddr, arg_paddr);
+ }
+ 
