@@ -139,9 +139,12 @@ else:
 buttons_obj = compile_c(SOURCE.parent / 'BostonButtons.c', OUT / 'BostonButtons.o', HAKIOS_C)
 input_obj = compile_c(SOURCE.parent / 'BostonInput.c', OUT / 'BostonInput.o')
 touch_obj = compile_c(SOURCE.parent / 'BostonTouch.c', OUT / 'BostonTouch.o', HAKIOS_C + ['-Wno-sign-conversion'])
+# boston: the battery (package/BostonBattery.c reads the PM7250B gauge, read-only) and its IOPMPowerSource (HakiosBattery.cpp)
+battery_obj = compile_c(SOURCE.parent / 'BostonBattery.c', OUT / 'BostonBattery.o', HAKIOS_C + ['-Wno-sign-conversion'])
+power_source_obj = compile_cxx(SOURCE.parent / 'HakiosBattery.cpp', OUT / 'HakiosBattery.o')
 archive = OUT / 'libUsbDebug.a'
 archive.unlink(missing_ok=True)
 subprocess.run([shutil.which('llvm-ar') or 'ar', 'rcs', str(archive), str(obj), str(stub_obj), str(buttons_obj), str(input_obj),
-                str(touch_obj)],
+                str(touch_obj), str(battery_obj), str(power_source_obj)],
                check=True)
 print(f'PASS: {archive.relative_to(ROOT)} ({archive.stat().st_size} bytes)')

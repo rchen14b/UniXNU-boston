@@ -35,6 +35,7 @@ volatile uint32_t boston_touch_events;
 
 void boston_input_init(void);
 void boston_touch_init(void);
+void boston_battery_init(void);
 
 void
 loader_log_putc(char c)
@@ -147,6 +148,7 @@ boston_input_init(void)
 	}
 	hakios_buttons_init();
 	boston_touch_init();
+	boston_battery_init();          /* package/BostonBattery.c: IOPMPowerSource from the PM7250B gauge (boston-battery=0: off) */
 }
 
 /*

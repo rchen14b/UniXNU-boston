@@ -73,7 +73,7 @@ extern "C" {
 #include "SmmuBypass.h"
 #include "RuanBattery.h"
 
-extern struct hakios_battery_state g_ruan_battery __attribute__((weak_import));
+extern struct hakios_battery_state g_boston_battery __attribute__((weak_import));
 extern void boot_progress_stage(const char *text) __attribute__((weak_import));
 
 // package/LegacyDisplayProbe.cpp (ruan): the GOP scanout NativeLegacyDisplay copies frames into.
@@ -679,22 +679,22 @@ static void handleCommand(TerminalSession &s, const char *raw) {
             if (&ruan_bl_mirror_status) {snprintf(buf, sizeof(buf), "[usb] BACKLIGHT %s\r\n", ruan_bl_mirror_status); s.reply.writeStr(buf);}
         }
     } else if (strEq(raw, "battery") || strEq(raw, "power")) {
-        // g_ruan_battery declared at file scope in extern "C" block above (weak_import)
-        if (&g_ruan_battery) {
+        // g_boston_battery (package/BostonBattery.c) declared at file scope above (weak_import)
+        if (&g_boston_battery) {
             // 0 means "not measured" in the driver: say so instead of printing 0 mA / 0 C
             char cur[16] = "unknown", temp[16] = "unknown";
-            if (g_ruan_battery.current_ua) snprintf(cur, sizeof(cur), "%dmA", g_ruan_battery.current_ua / 1000);
-            if (g_ruan_battery.temperature_hundredths) snprintf(temp, sizeof(temp), "%dC", g_ruan_battery.temperature_hundredths / 100);
+            if (g_boston_battery.current_ua) snprintf(cur, sizeof(cur), "%dmA", g_boston_battery.current_ua / 1000);
+            if (g_boston_battery.temperature_hundredths) snprintf(temp, sizeof(temp), "%dC", g_boston_battery.temperature_hundredths / 100);
             snprintf(buf, sizeof(buf),
                      "[usb] BATTERY: present=%d level=%d%% (estimated from voltage) volt=%dmV cur=%s temp=%s ext=%d chg=%d full=%d"
                      " (voltage source: see 'battery:' line in log)\r\n",
-                     g_ruan_battery.present,
-                     g_ruan_battery.percent_hundredths / 100,
-                     g_ruan_battery.voltage_uv / 1000,
+                     g_boston_battery.present,
+                     g_boston_battery.percent_hundredths / 100,
+                     g_boston_battery.voltage_uv / 1000,
                      cur, temp,
-                     g_ruan_battery.external,
-                     g_ruan_battery.status == 1,
-                     g_ruan_battery.status == 4);
+                     g_boston_battery.external,
+                     g_boston_battery.status == 1,
+                     g_boston_battery.status == 4);
         } else {
             snprintf(buf, sizeof(buf), "[usb] BATTERY: driver not linked\r\n");
         }

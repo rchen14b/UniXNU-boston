@@ -22,7 +22,8 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Our own iOS 16 payload (XNU 8796, board config for boston), UFS root on `userdata` (LUN 4) | **works** (2026-12-12): SpringBoard, lock screen and home screen |
 | Display (GOP framebuffer), touch (GT9916, its firmware loaded at boot), power and volume keys | **works** (2026-12-12) |
 | All 8 CPU cores (`smp=1`) | **works** (2026-12-13): `cpu_ttep` written back to memory before CPU_ON, and plain GICv3 SGIs for IPIs (`armcpu-spi-ipi=0`); see the SMP notes in [board.toml](board.toml) |
-| Battery, GPU acceleration, Wi-Fi, Bluetooth, cellular | not yet |
+| Battery (level, charging and full state in the status bar) | **works** (2026-12-13): read-only from the PM7250B fuel gauge and charger over the SPMI observer channel (the ADSP still owns charging); see [package/BostonBattery.c](package/BostonBattery.c) |
+| GPU acceleration, Wi-Fi, Bluetooth, cellular | not yet |
 
 What differs from dizi, to be measured on the phone first:
 - **Bootloader.** Motorola ABL (MBM 3.0) instead of Xiaomi's. The stock image format is the same as dizi's (boot.img
