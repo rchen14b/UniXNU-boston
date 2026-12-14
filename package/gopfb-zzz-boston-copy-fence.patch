@@ -1,0 +1,76 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -59,6 +59,9 @@
+ // [9] swaps held back until the GPU had written the frame (the compositor submits the swap when the command buffer is scheduled), [10] total
+ // and [11] longest wait (us), [12] waits that reached 250 ms, [13] waits of 8 ms or more (longer than a refresh at 120 Hz: the frame missed a flip).
+ extern "C" {volatile uint32_t native_legacy_direct[14];}
++// boston: the CPU copy's wait for the GPU fences handed out before its swap (copyFenced): [0] waits begun, [1] total us waited,
++// [2] longest us, [3] waits given up at fb-copy-fence-ms, [4] copies that found the fences already retired.
++extern "C" {volatile uint32_t native_legacy_copy_fence[5];}
+ extern "C" bool native_adreno_fences(uint32_t *submitted,uint32_t *retired) __attribute__((weak_import));
+ extern "C" bool native_adreno_fences_detail(uint32_t *,uint32_t *,uint32_t *) __attribute__((weak_import));
+ // The swap lifecycle: native_legacy_ring holds the newest native_legacy_ring_cap events (allocated at start: a static array of this size no longer fits the kernel's data segment), {[0] microseconds since boot (64 bit), [1] event << 56 | slot + 1 << 48 |
+@@ -409,6 +412,41 @@
+         }
+         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
+         fenceTimer->setTimeoutUS(200);
++        return false;
++    }
++    // boston: gpuWrote for the CPU copy. Nothing to wait for before the GPU is published (detail[2] stays 0); the poll timer is made on
++    // first use (startDirect makes it only for dpu-scanout=2); a wait past fb-copy-fence-ms (default 100, a hung GPU) copies anyway, so
++    // the screen shows a torn frame instead of stopping. fb-copy-fence=0 turns the wait off.
++    bool copyFenced(const OriginalLegacySwapRequest *request) {
++        unsigned on=1,capMs=100;
++        PE_parse_boot_argn("fb-copy-fence",&on,sizeof(on));PE_parse_boot_argn("fb-copy-fence-ms",&capMs,sizeof(capMs));
++        if(on!=1 || !&native_adreno_fences_detail)return true;
++        uint32_t submitted=0,retired=0,detail[3]={0,0,4};
++        if(!native_adreno_fences_detail(&submitted,&retired,detail) && detail[2]==0)return true;
++        if(!fenceTimer) {
++            IOWorkLoop *loop=getWorkLoop();
++            fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
++            if(!fenceTimer)return true;
++            if(loop->addEventSource(fenceTimer)!=kIOReturnSuccess){OSSafeReleaseNULL(fenceTimer);return true;}
++        }
++        const bool waited=fenceFor==request && fenceSince;
++        if(gpuWrote(request)) {
++            if(!waited) {native_legacy_copy_fence[4]=native_legacy_copy_fence[4]+1;return true;}
++            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
++            const uint32_t us=uint32_t(ns/1000);
++            native_legacy_copy_fence[1]=native_legacy_copy_fence[1]+us;
++            if(us>native_legacy_copy_fence[2])native_legacy_copy_fence[2]=us;
++            return true;
++        }
++        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
++        const uint32_t us=uint32_t(ns/1000);
++        if(!waited)native_legacy_copy_fence[0]=native_legacy_copy_fence[0]+1;
++        if(us>native_legacy_copy_fence[2])native_legacy_copy_fence[2]=us;
++        if(ns>=(uint64_t)capMs*1000000ull) {
++            fenceTimer->cancelTimeout();fenceFor=nullptr;
++            native_legacy_copy_fence[3]=native_legacy_copy_fence[3]+1;native_legacy_copy_fence[1]=native_legacy_copy_fence[1]+us;
++            return true;
++        }
+         return false;
+     }
+     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
+@@ -703,8 +741,10 @@
+         }
+         if(lowScale!=1 && half){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
++        bool fenced=false;
+         if(directOn && lowScale==1 && !half && !gpuBypass && !latchRequest) {
+             if(!gpuWrote(request)) {transferred=true;return;}
++            fenced=true;
+             const int slot=directSlot(surface,memory);
+             if(slot>=0) {
+                 native_legacy_swap_stage(1);
+@@ -717,6 +757,10 @@
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
++        // boston: the CPU copy reads the surface itself, so it waits for the GPU as the direct flip does (the compositor swaps when its
++        // command buffer is scheduled, not when the GPU finished it). Without the wait the copy caught Metal frames half drawn: bands of
++        // the previous frame and the rasterizer's edge in blocks (2026-12-14, the first iOS 16 Metal home screen).
++        if(!fenced && !gpuBypass && !copyFenced(request)) {transferred=true;return;}
+         directToBoot();
+         stat(7);note(7,-1,request);
+         if(!gpuBypass && lowScale==1 && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {

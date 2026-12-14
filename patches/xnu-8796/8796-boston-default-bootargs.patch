@@ -1,24 +1,26 @@
 boston: built-in default boot-args (command line wins), after ruan's ruan-default-bootargs.patch: boston's 608-byte boot-args
-buffer was full. ruan-gpu=18 (the Adreno 710 at boot) and the GOP display's kernel-only offline-*/vsync arguments.
+buffer was full. ruan-gpu=18 (the Adreno 710 at boot), ruan-gpu-perf/dcvs/irq (ruan's GPU clocks, governor and interrupt) and the GOP display's kernel-only offline-*/vsync arguments.
 
---- a/pexpert/gen/bootargs.c	2026-12-13 22:56:29
-+++ b/pexpert/gen/bootargs.c	2026-12-13 22:56:29
-@@ -187,13 +187,23 @@
+--- a/pexpert/gen/bootargs.c	2026-12-14 08:57:16
++++ b/pexpert/gen/bootargs.c	2026-12-14 08:57:16
+@@ -186,6 +186,16 @@
+ 
  	return arg_found;
  }
- 
++
 +/* boston: built-in default boot-args, looked up when an argument is not on the command line (the command line always wins).
 + * iOS's boot-args buffer holds 608 bytes and boston's arguments filled it, so kernel-only settings that never change live here
 + * (after ruan's ruan-default-bootargs.patch). Userland reads only the real command line (kern.bootargs), so nothing a process
 + * reads may move here (the Adreno Metal plugin reads diag=, gpu-prime= and tu-debug= from kern.bootargs).
 + *   ruan-gpu=18          the Adreno 710 at boot (package/RuanGpuPower.c ruan_gpu_survey): power-up, zap secure exit, driver
++ *   ruan-gpu-perf/dcvs/irq=1  ruan's GPU set (KGSL gen7 clock + DDR bandwidth tables, the governor, SPI 300 completions)
 + *   offline-* vsync=60   the GOP display behind IOMobileFramebufferLegacy (was on the command line) */
-+static char boston_default_boot_args[] = "ruan-gpu=18 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
++static char boston_default_boot_args[] = "ruan-gpu=18 ruan-gpu-perf=1 ruan-gpu-dcvs=1 ruan-gpu-irq=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 "
 +    "offline-legacy-gop=1 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=60";
-+
+ 
  boolean_t
  PE_parse_boot_argn(
- 	const char      *arg_string,
+@@ -193,7 +203,8 @@
  	void            *arg_ptr,
  	int                     max_len)
  {
@@ -28,7 +30,7 @@ buffer was full. ruan-gpu=18 (the Adreno 710 at boot) and the GOP display's kern
  }
  
  boolean_t
-@@ -202,7 +212,8 @@
+@@ -202,7 +213,8 @@
  	char            *arg_ptr,
  	int                     strlen)
  {

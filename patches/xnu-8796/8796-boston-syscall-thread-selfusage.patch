@@ -1,0 +1,19 @@
+boston: let thread_selfusage (syscall 482) past the Unix syscall filter. iOS 16's backboardd sandbox kills the render server on
+it (deny syscall-unix 482, exc 10 / SIGKILL) once the Adreno Metal device opens and its runtime reads thread CPU time (2026-12-14).
+
+--- a/security/mac_process.c	2026-12-14 09:12:39
++++ b/security/mac_process.c	2026-12-14 09:12:47
+@@ -604,6 +604,13 @@
+ 		return 0;
+ 	}
+ 
++	/* boston: thread_selfusage (482, what clock_gettime(CLOCK_THREAD_CPUTIME_ID) calls) only reads the caller's own thread CPU
++	 * time. iOS 16's backboardd profile answers it with SIGKILL; the Adreno Metal runtime (metal2vulkan work_counts.rs,
++	 * submit_stalls.rs) times its own work with it once its device opens, and iOS 17's profile lets it through. */
++	if (scnum == 482) {
++		return 0;
++	}
++
+ 	MAC_CHECK(proc_check_syscall_unix, curp, scnum);
+ 
+ 	return error;

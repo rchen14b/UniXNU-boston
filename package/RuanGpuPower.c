@@ -883,7 +883,7 @@ static int ruan_arc_vote(const struct ruan_cmddb_res *pri, const struct ruan_cmd
 /* ruan-gpu-perf=1: the full KGSL gen7 tables (adreno_gen7_rpmh.c build_dcvs_table / build_bw_table) from the live DT
  * (ruan-live.dts:16151-16290, speed-bin 0, ddr_device_type 7 = LPDDR4X). Ascending, index = HFI perf index. */
 struct ruan_gpu_opp { uint32_t khz, vlvl, bus; };
-static const struct ruan_gpu_opp ruan_gpu_opps[] = {
+static struct ruan_gpu_opp ruan_gpu_opps[] = {   /* boston: the speed bin's clocks replace a few (boston_gpu_bin) */
 	{295000, 0x38, 2}, {345000, 0x40, 2}, {500000, 0x80, 4}, {600000, 0xc0, 5}, {650000, 0xe0, 6},
 	{734000, 0x100, 7}, {816000, 0x140, 8}, {875000, 0x180, 8}, {940000, 0x1a0, 8},
 };
@@ -892,6 +892,42 @@ static const struct ruan_gpu_opp ruan_gpu_opps[] = {
 static const uint32_t ruan_ddr7_kbps[] = {0, 781250, 2136718, 3000000, 3972656, 5285156, 6074218, 6671875, 8332031};
 #define RUAN_DDR7_LEVELS (sizeof ruan_ddr7_kbps / sizeof ruan_ddr7_kbps[0])
 static unsigned perf_level;   /* the boot perf index once the multi-level tables are in, else 0 (ruan-gpu-dcvs needs it) */
+
+/* boston: the GPU speed bin. KGSL reads the nvmem cell gpu_speed_bin@119 (boston.dts: 2 bytes at qfprom 0x221c8000 + 0x119,
+ * bits 5..12) and takes the matching qcom,gpu-pwrlevels-N. The six bins of boston's DT share the corners above, but differ at
+ * the top: 0x00/0xc6 940 MHz, 0xbe 900 at 0x1a0, 0xb2 844 at 0x180 (no 0x1a0), 0x8f 676 at 0x100 (nothing higher), 0x82 612 at
+ * 0xe0 (nothing higher). ruan's table and the one-level fallback both run 734 MHz at NOM, past what bins 0x8f/0x82 are rated
+ * for. gpu_top_level = the highest HFI perf index this part is rated for; an unknown bin gets L4 (600 MHz), which all have. */
+#define BOSTON_QFPROM 0x221c8000u
+static unsigned gpu_top_level = RUAN_GPU_OPPS;
+static uint32_t gpu_speed_bin = 0xffffffffu;
+static void boston_gpu_bin(void)
+{
+	static int done;
+	char msg[96];
+	if (done) return;
+	done = 1;
+	vm_offset_t q = ml_io_map_unmappable((vm_offset_t)BOSTON_QFPROM, 0x1000, 7);
+	if (!q) {
+		gpu_top_level = 4;
+		result_line("gpu bin: qfprom map failed, capped at L4 600 MHz");
+		return;
+	}
+	uint32_t w = *(volatile uint32_t *)(q + 0x118);
+	ml_io_unmap(q, 0x1000);
+	gpu_speed_bin = (((w >> 8) & 0xffffu) >> 5) & 0xffu;
+	switch (gpu_speed_bin) {
+	case 0x00: case 0xc6: gpu_top_level = 9; break;
+	case 0xbe: gpu_top_level = 9; ruan_gpu_opps[8].khz = 900000; break;
+	case 0xb2: gpu_top_level = 8; ruan_gpu_opps[7].khz = 844000; break;
+	case 0x8f: gpu_top_level = 6; ruan_gpu_opps[5].khz = 676000; break;
+	case 0x82: gpu_top_level = 5; ruan_gpu_opps[4].khz = 612000; break;
+	default: gpu_top_level = 4; break;
+	}
+	snprintf(msg, sizeof msg, "gpu bin: speed-bin 0x%x (qfprom+0x118 %08x) top L%u %u kHz vlvl 0x%x", gpu_speed_bin, w,
+		gpu_top_level, ruan_gpu_opps[gpu_top_level - 1].khz, ruan_gpu_opps[gpu_top_level - 1].vlvl);
+	result_line(msg);
+}
 
 /* KGSL rpmh_arc_cmds: entries up to the zero padding */
 static unsigned ruan_arc_num(const struct ruan_cmddb_res *r)
@@ -936,6 +972,7 @@ static int ruan_build_perf_tables(const struct ruan_cmddb_res *res, uint32_t gmu
 	static const unsigned bcm[3] = {3, 4, 5};
 	static const uint32_t buswidth[3] = {16, 4, 0};   /* gen7_ddr_bcms: SH0 16, MC0 4, ACV fixed */
 	uint32_t votes[RUAN_GPU_OPPS];
+	const unsigned levels = gpu_top_level;   /* boston: the speed bin's levels only */
 	char msg[96];
 
 	for (unsigned i = 0; i < 3; i++) {
@@ -949,7 +986,7 @@ static int ruan_build_perf_tables(const struct ruan_cmddb_res *res, uint32_t gmu
 		result_line("gpu perf: CN0 missing in cmd-db, keeping the one-level tables");
 		return 0;
 	}
-	for (unsigned i = 0; i < RUAN_GPU_OPPS; i++) {
+	for (unsigned i = 0; i < levels; i++) {
 		if (!ruan_arc_vote_kgsl(&res[0], &res[1], ruan_gpu_opps[i].vlvl, &votes[i])) {
 			snprintf(msg, sizeof msg, "gpu perf: gfx.lvl has no corner >= 0x%x, keeping the one-level tables", ruan_gpu_opps[i].vlvl);
 			result_line(msg);
@@ -959,10 +996,10 @@ static int ruan_build_perf_tables(const struct ruan_cmddb_res *res, uint32_t gmu
 
 	memset(perf, 0, 58 * sizeof(uint32_t));
 	memset(bw, 0, 159 * sizeof(uint32_t));
-	perf[0] = 1 + RUAN_GPU_OPPS;
+	perf[0] = 1 + levels;
 	perf[1] = 2;
 	perf[2] = 0; perf[3] = 0xffffffffu; perf[4] = 0;    /* level 0: off; cx_vote off (no qcom,cx-level in DT) */
-	for (unsigned i = 0; i < RUAN_GPU_OPPS; i++) {
+	for (unsigned i = 0; i < levels; i++) {
 		perf[5 + 3 * i] = votes[i];
 		perf[6 + 3 * i] = 0xffffffffu;
 		perf[7 + 3 * i] = ruan_gpu_opps[i].khz;
@@ -1008,6 +1045,8 @@ static void ruan_build_hfi_tables(uint32_t *perf, uint32_t *bw, uint32_t *boot_v
 	uint32_t acv_addr = 0x5000cu;
 	uint32_t perf_on = 0;
 	int perf_ok = 0;
+	boston_gpu_bin();
+	const unsigned fallback = gpu_top_level < 6 ? gpu_top_level : 6;   /* boston: L6 734 MHz NOM, or the bin's top */
 	PE_parse_boot_argn("ruan-gpu-perf", &perf_on, sizeof(perf_on));
 	boot_vote[0] = 1; boot_vote[1] = 1; boot_vote[2] = 1;   /* GX_BW_PERF_VOTE {ack_type block, perf idx, bw idx} */
 
@@ -1053,7 +1092,7 @@ static void ruan_build_hfi_tables(uint32_t *perf, uint32_t *bw, uint32_t *boot_v
 			}
 
 			/* ruan-gpu-corner=<RPMh level>: GX corner for the active level (DT gpu-pwrlevels: 0x100 NOM = 734 MHz); default 64 (LOW_SVS) */
-			uint32_t corner = 256;   /* NOM: 734 MHz (rbu124u+); was 64 LOW_SVS 295 MHz */
+			uint32_t corner = ruan_gpu_opps[fallback - 1].vlvl;   /* NOM 0x100: 734 MHz (rbu124u+), or the bin's top (boston) */
 			PE_parse_boot_argn("ruan-gpu-corner", &corner, sizeof(corner));
 			if (res[0].found && res[1].found) (void)ruan_arc_vote(&res[0], &res[1], corner, &gpu_vote);
 			if (res[2].found && res[1].found) (void)ruan_arc_vote(&res[2], &res[1], 48, &gmu_vote);
@@ -1076,10 +1115,10 @@ static void ruan_build_hfi_tables(uint32_t *perf, uint32_t *bw, uint32_t *boot_v
 	}
 	if (perf_ok) {
 		/* ruan-gpu-level=N: fixed HFI perf index, 1 = 295 ... 9 = 940 MHz; default 6 = 734 MHz (NOM) */
-		uint32_t level = 6;
+		uint32_t level = fallback;   /* boston: 6, or the bin's top */
 		PE_parse_boot_argn("ruan-gpu-level", &level, sizeof(level));
 		if (level < 1) level = 1;
-		if (level > RUAN_GPU_OPPS) level = RUAN_GPU_OPPS;
+		if (level > gpu_top_level) level = gpu_top_level;
 		boot_vote[1] = level;
 		perf_level = level;
 		boot_vote[2] = ruan_gpu_opps[level - 1].bus;
@@ -1097,7 +1136,7 @@ static void ruan_build_hfi_tables(uint32_t *perf, uint32_t *bw, uint32_t *boot_v
 	perf[4] = 0;              /* Level 0: 0 kHz */
 	perf[5] = gpu_vote;       /* Level 1: active vote */
 	perf[6] = 0xffffffffu;    /* Level 1: cx_vote disabled */
-	perf[7] = 734000;         /* Level 1: 734 MHz at NOM (ruan-gpu-khz overrides); was 295 MHz */
+	perf[7] = ruan_gpu_opps[fallback - 1].khz;   /* Level 1: 734 MHz at NOM, or the bin's top (boston); ruan-gpu-khz overrides */
 	/* ruan-gpu-khz=<kHz>: the active level's clock; must match ruan-gpu-corner's DT pwrlevel (734000 with 0x100) */
 	{ uint32_t khz = 0; if (PE_parse_boot_argn("ruan-gpu-khz", &khz, sizeof(khz)) && khz >= 295000 && khz <= 940000) perf[7] = khz; }
 	perf[50] = 0;             /* GMU Level 0: vote off */
@@ -2098,7 +2137,7 @@ static void dcvs_thread(void *arg, int wres)
 	(void)arg; (void)wres;
 	unsigned hi = 9 /* 940 MHz, thermal cap above 85 C; ruan-gpu-max-level lowers it */, cur = ruan_gpu_dcvs[1] ? (unsigned)ruan_gpu_dcvs[1] : perf_level, cap, down = 0, fails = 0, n = 0, busy_sum = 0;
 	PE_parse_boot_argn("ruan-gpu-max-level", &hi, sizeof hi);
-	if (hi > RUAN_GPU_OPPS) hi = RUAN_GPU_OPPS;
+	if (hi > gpu_top_level) hi = gpu_top_level;   /* boston: the speed bin's top */
 	if (hi < DCVS_FLOOR) hi = DCVS_FLOOR;
 	cap = hi;
 	vm_offset_t tm = ml_io_map_unmappable((vm_offset_t)DCVS_TSENS0_TM, 0x1000, 7);

@@ -1,5 +1,5 @@
 diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
-index ee72363..699f558 100644
+index ee72363..3f3cd38 100644
 --- a/NativeAdrenoMetalPlugin.mm
 +++ b/NativeAdrenoMetalPlugin.mm
 @@ -92,6 +92,7 @@ static Gpu *makeGpu(unsigned port) {
@@ -10,7 +10,7 @@ index ee72363..699f558 100644
  // Progress markers 0x68xx (GPU6): 6800 entered, 6801 Turnip found, 6802 device made, 6803 returned to the discovery, 68f1 no Turnip, 68f2 no device.
  static unsigned gDiagBits;
  // Reads of the render server's own state for the framebuffer-format question (diagnostic only, for the exact QuartzCore of the target image; a read
-@@ -614,13 +615,18 @@ static id deviceForPort(unsigned port) {
+@@ -614,17 +615,23 @@ static id deviceForPort(unsigned port) {
                  device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
              } @catch (NSException *exception) {
                  device = nil;
@@ -27,12 +27,30 @@ index ee72363..699f558 100644
 -            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());
 +            char text[120];
 +            const char *why = nmb_last_error();
-+            snprintf(text, sizeof text, "PUB no device: %.50s", why && *why ? why : gOpenException);
++            snprintf(text, sizeof text, "PUB no device: %.50s %.40s", why && *why ? why : gOpenException, native_bridge_metal_open_note());
              streamText(*gpu, text);
              return nil;
          }
+         gpu->mark(0x6802);
++        {char text[96]; snprintf(text, sizeof text, "PUB device: %.40s", native_bridge_metal_open_note()); streamText(*gpu, text);}   // boston
+         // The display hand-off client on its own thread: it only serves, not the discovery.
+         pthread_t scanout;
+         pthread_attr_t attributes;
+diff --git a/NativeBridgeMetalFrontend.h b/NativeBridgeMetalFrontend.h
+index 380b11c..865be8f 100644
+--- a/NativeBridgeMetalFrontend.h
++++ b/NativeBridgeMetalFrontend.h
+@@ -9,6 +9,8 @@ extern "C" {
+ // Opens the process's one device: loader exports vkGetInstanceProcAddr (Turnip), cache is a writable shader-cache directory, registryID is the
+ // accelerator service's registry entry. missing (may be null) is told the class and selector of every unimplemented call.
+ id native_bridge_metal_open(const char *loader, const char *cache, uint64_t registryID, void (*missing)(const char *, const char *));
++// boston: the base class size the last open saw ("mtldev <bytes>"), or why it had none.
++const char *native_bridge_metal_open_note(void);
+ // The system shader cache (SharedShaderCache.h), named before native_bridge_metal_open. A reader passes the layer's directory and the
+ // user ids whose files it trusts there: its device then asks that directory, read only and by the layer's owner and mode rules, for
+ // what its own cache lacks. The process that fills the layer passes writer true and opens its device in the layer's directory: what
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index df72c78..d572596 100644
+index df72c78..2e7c878 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -889,7 +889,12 @@ static NSString *compileArgument(NSString *text) {
@@ -48,7 +66,16 @@ index df72c78..d572596 100644
   const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
   [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
   const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
-@@ -5300,7 +5305,12 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+@@ -5290,6 +5295,8 @@ extern "C" bool native_bridge_metal_system_cache(const char *reader,const uint32
+  gSystemCacheState=3;gSystemCacheText=nmb_last_error();
+  return false;
+ }
++static char gOpenNote[48];   // boston: what native_bridge_metal_open saw of the base class (native_bridge_metal_open_note)
++extern "C" const char *native_bridge_metal_open_note(void) {return gOpenNote;}
+ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint64_t registryID,void (*missing)(const char *,const char *)) {
+  if(gDeviceObject)return gDeviceObject;
+  gMissing=missing;gInFlight=[NSMutableSet set];
+@@ -5300,10 +5307,17 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
    const int fd=open(path.c_str(),O_WRONLY|O_CREAT|(renderStderr?O_APPEND:O_TRUNC)|O_CLOEXEC|O_NOFOLLOW,0600);
    if(fd>=0) {
     dprintf(fd,"native-metal runtime stderr boot=%s pid=%d\n",getenv("NATIVE_METAL_BOOT_SESSION")?:"unknown",getpid());
@@ -60,7 +87,29 @@ index df72c78..d572596 100644
 +#endif
    }
   }
-  gDevice=nmb_device_open(loader,cache);
+- gDevice=nmb_device_open(loader,cache);
++ // boston: a device the runtime opened stays open when the Objective-C side below refused it; the plugin then tries its next
++ // cache directory, and a second nmb_device_open made one more Vulkan device (and submission-check thread) per directory.
++ if(!gDevice)gDevice=nmb_device_open(loader,cache);
+  if(loader)gLoaderPath=loader;
+  if(diagOn() && loader) {
+   if(gpuTraceOn())if(void *library=dlopen(loader,RTLD_NOW|RTLD_NOLOAD))
+@@ -5345,9 +5359,15 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+  // so only 17's size is held to; the arm64e build (iPadOS 27, whose _MTLDevice is larger) needs the class to exist.
+ #if defined(__arm64e__)
+  if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
++#else
++ if(base)snprintf(gOpenNote,sizeof gOpenNote,"mtldev %zu",class_getInstanceSize(base));else strlcpy(gOpenNote,"no _MTLDevice",sizeof gOpenNote);
++#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
++ // iOS 16 (boston): its _MTLDevice is not 17's 536 bytes; the subclass adds no instance variables and reads none of the base's.
++ if(!base){NBLOG(@"native-metal: no _MTLDevice");return nil;}
+ #else
+  if(!base || class_getInstanceSize(base)!=536){NBLOG(@"native-metal: unexpected _MTLDevice ABI");return nil;}
+ #endif
++#endif
+ #endif
+  if(!base)base=[NSObject class];
+  Class cls=objc_allocateClassPair(base,"NativeBridgeMetalDevice",0);if(!cls)return nil;
 diff --git a/bridge/patches/0065-ruan-ios-read-pages.patch b/bridge/patches/0065-ruan-ios-read-pages.patch
 new file mode 100644
 index 0000000..8721fa2

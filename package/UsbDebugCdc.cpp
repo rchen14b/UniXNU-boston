@@ -21,6 +21,8 @@ extern "C" volatile uint32_t ruan_screen_off __attribute__((weak_import)), ruan_
     ruan_screen_changes __attribute__((weak_import));
 extern "C" unsigned armcpu_stats_row(unsigned, char *, unsigned) __attribute__((weak_import));   // ArmCpu.cpp, USB `cpu` (per-core rows need diag=1)   // RuanCpuFreq.c, USB `cpufreq`
 extern "C" volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));   // NativeLegacyDisplay direct-scanout counters
+extern "C" volatile uint32_t native_legacy_copy_fence[5] __attribute__((weak_import));   // gopfb-zzz-boston-copy-fence.patch
+extern "C" bool native_adreno_fences_detail(uint32_t *, uint32_t *, uint32_t *) __attribute__((weak_import));   // Adreno740 driver
 // boston: boston-hb=N logs one "boston hb" line every N seconds from the terminal thread: uptime, processes, free memory and
 // ShengUfs's counters (root window requests/MiB/ms), so the USB log tells slow I/O, a stuck userspace and memory exhaustion apart.
 extern "C" void native_ufs_stats_text(char *, size_t) __attribute__((weak_import));
@@ -713,6 +715,14 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         snprintf(buf, sizeof(buf), "[usb] bootargs=%s\r\n", PE_boot_args());
         s.reply.writeStr(buf);
     } else if (strEq(raw, "display")) {
+        {   // boston: the CPU copy's wait for the GPU (waits begun, us waited in all, longest, given up, copies with nothing to wait for)
+            const volatile uint32_t *cf = &native_legacy_copy_fence ? native_legacy_copy_fence : nullptr;
+            uint32_t d_sub = 0, d_ret = 0, d_det[3] = {0, 0, 0};
+            const bool d_ok = &native_adreno_fences_detail && native_adreno_fences_detail(&d_sub, &d_ret, d_det);
+            snprintf(buf, sizeof(buf), "[usb] COPY-FENCE waits=%u total_us=%u max_us=%u giveups=%u ready=%u | gpu fences %s %u/%u\r\n",
+                     cf ? cf[0] : 0, cf ? cf[1] : 0, cf ? cf[2] : 0, cf ? cf[3] : 0, cf ? cf[4] : 0, d_ok ? "ok" : "unknown", d_sub, d_ret);
+            s.reply.writeStr(buf);
+        }
         uint32_t f_sub = 0, f_ret = 0;
         if (&native_adreno_fences) native_adreno_fences(&f_sub, &f_ret);
         snprintf(buf, sizeof(buf),
