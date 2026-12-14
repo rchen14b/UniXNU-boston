@@ -209,6 +209,7 @@ static void pmic_receive(void *context, const uint8_t *data, uint32_t length) { 
 static const ShengAdspClient pmic_client = { pmic_state, pmic_receive };
 extern int boston_adsp_start(unsigned mode);
 extern void boston_adsp_firmware(const char *name);
+extern int boston_adsp_dump(int force);
 extern volatile int32_t native_adsp_stats[16];
 extern char native_adsp_text[96];
 extern volatile int32_t native_qrtr_stats[16];   /* ShengQrtr.c: the IPC router on IPCRTR and its service locator */
@@ -252,6 +253,11 @@ boston_audio_command(const char *args, char *out, size_t size)
 		}
 		if (rc) snprintf(out, size, "[usb] AUDIO adsp: not started (%d)\r\n", rc);
 		else snprintf(out, size, "[usb] AUDIO adsp: started; `audio` shows the stage\r\n");
+		return 0;
+	}
+	if (!strcmp(args, "dump")) {   /* after a DSP fatal: PAS shutdown, then the strings it wrote into its zeroed memory (log) */
+		const int rc = boston_adsp_dump(0);
+		snprintf(out, size, rc ? "[usb] AUDIO dump: not started (%d)\r\n" : "[usb] AUDIO dump: started; \"boston adsp dump:\" lines in the log\r\n", rc);
 		return 0;
 	}
 	if (!*args) { adsp_status(out, size); return 0; }

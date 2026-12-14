@@ -588,6 +588,13 @@ bool start() {
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(StSmp2p, rc); release(dtb); release(adsp); return false;}
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
+    // boston: the entries Android's kernel adds to this item before the DSP starts (live DT smp2p-adsp): "sleepstate" (smp2p_sleepstate:
+    // bit 0 set = the application processors are awake; the DSP's power and sensor code reads it) and "rdbg" (remote debug, 0).
+    {
+        const int sleep = qcom_smp2p_add_entry(&gP2p, "sleepstate");
+        if (sleep >= 0) qcom_smp2p_update(&gP2p, sleep, 1u, 1u);
+        (void)qcom_smp2p_add_entry(&gP2p, "rdbg");
+    }
     stage(StSmp2p);
     if (!attachIrqs()) {release(dtb); release(adsp); return false;}
     kickSmp2p();
@@ -728,6 +735,71 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 }
 
 // boston: BostonAudio.c's `audio adsp` (mode 2: boot the DSP and bring GLINK up; mode 1: map and survey only). Once only per boot.
+// boston: after a fatal, what the DSP wrote into its zero-initialized memory (the error service's message, file names, PD names),
+// as Linux takes a ramdump: PAS shutdown first (TrustZone then gives the carveout back), then the tails [file_size, memory_size) of
+// the loadable segments are scanned for printable runs. Read only; on its own thread; once.
+namespace {
+volatile int32_t gDumpState;  // 0 never, 1 running, 2 done, negative: refused
+void dumpThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "boston-adsp-dump");
+    if (!(gSlave & kFatal) && gDumpState != 3) {gDumpState = -1; printf("boston adsp dump: refused: the DSP has not reported fatal\n"); return;}
+    // the whole crash reason (item 423, global partition)
+    QcomSmemPartition global;
+    uint32_t at = 0, size = 0;
+    if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global) && !qcom_smem_find(&gSmem, &global, kItemCrash, &at, &size)) {
+        char text[257];
+        size_t n = 0;
+        for (; n < sizeof text - 1 && n < size; ++n) {const char c = (char)gSmemW.va[at + n]; if (!c) break; text[n] = c >= 32 && c < 127 ? c : '.';}
+        text[n] = 0;
+        printf("boston adsp dump: crash reason (%u bytes): %s\n", size, text);
+    }
+    const bool down = scmOk(scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0));
+    printf("boston adsp dump: PAS shutdown %s\n", down ? "ok" : "FAILED (the carveout may still be the DSP's: not read)");
+    if (!down) {gDumpState = -3; return;}
+    Window region = {};
+    if (!mapWindow(region, kAdspBase, kAdspSize)) {gDumpState = -2; printf("boston adsp dump: carveout not mapped\n"); return;}
+    const QcomMdtImage &mdt = gAdspImage.mdt;
+    unsigned printed = 0;
+    char run[121];
+    for (unsigned i = 0; i < mdt.count && printed < 400; ++i) {
+        const QcomMdtSegment &seg = mdt.segment[i];
+        if (!seg.load || seg.memory_size <= seg.file_size) continue;
+        const uint64_t base = mdt.relocatable ? seg.address - mdt.min_address : seg.address - kAdspBase;
+        if (base + seg.memory_size > kAdspSize) continue;
+        printf("boston adsp dump: segment %u: zero tail %#llx..%#llx\n", i, (unsigned long long)(kAdspBase + base + seg.file_size),
+               (unsigned long long)(kAdspBase + base + seg.memory_size));
+        size_t len = 0;
+        uint64_t start = 0;
+        for (uint64_t k = seg.file_size; k < seg.memory_size && printed < 400; ++k) {
+            const uint8_t c = region.va[base + k];
+            if (c >= 32 && c < 127) {
+                if (!len) start = k;
+                if (len < sizeof run - 1) run[len] = (char)c;
+                ++len;
+                continue;
+            }
+            if (len >= 10) {
+                run[len < sizeof run - 1 ? len : sizeof run - 1] = 0;
+                printf("boston adsp dump: %#llx: %s%s\n", (unsigned long long)(kAdspBase + base + start), run, len >= sizeof run - 1 ? "..." : "");
+                ++printed;
+            }
+            len = 0;
+        }
+    }
+    unmap(region);
+    printf("boston adsp dump: done, %u strings\n", printed);
+    gDumpState = 2;
+}
+}  // namespace
+extern "C" int boston_adsp_dump(int force) {
+    if (gDumpState == 1 || gDumpState == 2) return -16;
+    if (native_adsp_stats[0] < StStarted && native_adsp_stats[0] > -StStarted) return -2;
+    gDumpState = force ? 3 : 1;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(dumpThread, nullptr, &thread) != KERN_SUCCESS) {gDumpState = -7; return -7;}
+    thread_deallocate(thread);
+    return 0;
+}
 extern "C" void sheng_qrtr_start(void);   // ShengQrtr.c: the IPC router on "IPCRTR" and the service locator the DSP's domains ask
 extern "C" void boston_adsp_firmware(const char *name) {if (!native_adsp_stats[0] && name && *name) gFwName = name;}
 extern "C" int boston_adsp_start(unsigned mode) {
