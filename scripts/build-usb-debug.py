@@ -135,6 +135,8 @@ touch_obj = compile_c(SOURCE.parent / 'BostonTouch.c', OUT / 'BostonTouch.o', HA
 # boston: the battery (package/BostonBattery.c reads the PM7250B gauge, read-only) and its IOPMPowerSource (HakiosBattery.cpp)
 battery_obj = compile_c(SOURCE.parent / 'BostonBattery.c', OUT / 'BostonBattery.o', HAKIOS_C + ['-Wno-sign-conversion'])
 power_source_obj = compile_cxx(SOURCE.parent / 'HakiosBattery.cpp', OUT / 'HakiosBattery.o')
+# boston: the OLED's brightness (DCS 0x51 through the DSI controller's command FIFO) and CoreBrightness's backlight service
+backlight_obj = compile_cxx(SOURCE.parent / 'BostonBacklight.cpp', OUT / 'BostonBacklight.o')
 # boston: the Adreno 710 power-up (the ruan port's package/RuanGpuPower.c + AdrenoHfi.c, stages gpu 1..16 of the USB `gpu`
 # command). It embeds the GMU and SQE firmware from .cache/gpu-fw/RuanBuiltinFw.h (scripts/make-gpu-fw-header.py, vendor
 # firmware, never in git); without that header the GPU objects are left out and `gpu` answers "not built".
@@ -153,7 +155,7 @@ else:
 # The weak stubs come last: the archive is linked without -force_load, so a member is pulled in only for a symbol nothing else
 # defines yet. A stub for a name that a real object here defines (RuanGpuPower.o's ruan_gpu_run, ...) would win that race and
 # the real object would never be linked, so those names get no stub.
-real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, *gpu_objs]
+real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, backlight_obj, *gpu_objs]
 defined = set()
 for o in real_objs:
     listing = subprocess.run(['xcrun', 'nm', '-g', '-U', str(o)], capture_output=True, text=True, check=True).stdout
@@ -171,6 +173,6 @@ print(f'weak stubs: {len(names_func)} functions, {len(names_data)} data symbols 
 archive = OUT / 'libUsbDebug.a'
 archive.unlink(missing_ok=True)
 subprocess.run([shutil.which('llvm-ar') or 'ar', 'rcs', str(archive), str(obj), str(stub_obj), str(buttons_obj), str(input_obj),
-                str(touch_obj), str(battery_obj), str(power_source_obj), *map(str, gpu_objs)],
+                str(touch_obj), str(battery_obj), str(power_source_obj), str(backlight_obj), *map(str, gpu_objs)],
                check=True)
 print(f'PASS: {archive.relative_to(ROOT)} ({archive.stat().st_size} bytes)')

@@ -65,6 +65,7 @@ extern "C" int ruan_backlight_set_level(uint32_t level) __attribute__((weak_impo
 extern "C" int ruan_backlight_reg(uint8_t reg, int value) __attribute__((weak_import));
 extern "C" struct ruan_backlight_state g_ruan_backlight __attribute__((weak_import));
 extern "C" char ruan_bl_mirror_status[96] __attribute__((weak_import));
+extern "C" int boston_backlight_command(const char *args, char *out, size_t size) __attribute__((weak_import));   // BostonBacklight.cpp
 extern "C" volatile uint32_t ruan_touch_multi __attribute__((weak_import));   // RuanInput.c / novatek: multi-finger reports
 extern "C" volatile uint32_t ruan_touch_maxfingers __attribute__((weak_import));
 extern "C" volatile uint32_t ruan_touch_lastmulti[4] __attribute__((weak_import));
@@ -655,8 +656,12 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         }
         s.reply.writeStr(buf);
     } else if (strEq(raw, "backlight") || strStarts(raw, "backlight ")) {
+        // boston (package/BostonBacklight.cpp): "backlight" the state, "backlight N" a raw panel level, "backlight regs" the DSI registers
+        if (&boston_backlight_command) {
+            boston_backlight_command(raw + 9, buf, sizeof(buf));
+            s.reply.writeStr(buf);
         // "backlight" shows the SY7758 state; "backlight N" (16..4095) writes the brightness and reads it back
-        if (!&g_ruan_backlight || !&ruan_backlight_set_level) {
+        } else if (!&g_ruan_backlight || !&ruan_backlight_set_level) {
             s.reply.writeStr("[usb] BACKLIGHT: driver not linked\r\n");
         } else if (strStarts(raw, "backlight reg ") && &ruan_backlight_reg) {
             // "backlight reg R" reads SY7758 register R; "backlight reg R V" writes V then reads it back
