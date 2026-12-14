@@ -149,6 +149,10 @@ boston_input_init(void)
 	hakios_buttons_init();
 	boston_touch_init();
 	boston_battery_init();          /* package/BostonBattery.c: IOPMPowerSource from the PM7250B gauge (boston-battery=0: off) */
+	// The Adreno 710 at boot (package/RuanGpuPower.c): ruan-gpu=18 (built-in default) brings up the GPU, leaves secure mode through the
+	// zap shader and publishes the driver, on a thread once init exists, so Metal clients find it ready.
+	extern void ruan_gpu_survey(void) __attribute__((weak_import));
+	if (&ruan_gpu_survey) ruan_gpu_survey();
 }
 
 /*

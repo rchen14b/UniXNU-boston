@@ -440,6 +440,95 @@ void native_legacy_display_probe(void) {
 }
 
 // bsd_autoconf (offline-legacy-start.patch), after IOKitBSDInit().
+// boston: the accelerator Metal discovery and Turnip find through IOServiceMatching("IOAcceleratorES"), from the ruan port
+// (UniXNU-Redmi-Pad-Pro-5G package/LegacyDisplayProbe.cpp ruan_gpu_publish_accelerator / native_adreno_new_user_client). The class
+// (package/NativeAdrenoAccelerator.cpp) is bound to the original 20H392 IOAcceleratorES by scripts/build-adreno-accelerator-20H392.py;
+// its static initializer runs here, after IOGPUFamily has loaded. Opens go to the Adreno driver (RuanAdrenoGlue.cpp's
+// NativeAdrenoPublish.cpp, renamed ruan_adreno_driver_new_user_client), which answers kIOReturnNotReady until gpu 18 has run.
+// The USB `gpu` command prints the stage and counters (METAL row).
+void native_adreno_accelerator_static_init(void) __asm__("__GLOBAL__sub_I_NativeAdrenoAccelerator.cpp") __attribute__((weak_import));
+IOService *native_adreno_accelerator_allocate(void) __attribute__((weak_import));
+unsigned native_adreno_accelerator_instance_size(void) __attribute__((weak_import));
+IOUserClient *native_adreno_user_client_create(task_t, void *, UInt32, OSDictionary *) __attribute__((weak_import));
+IOReturn ruan_adreno_driver_new_user_client(IOService *, task_t, void *, UInt32, OSDictionary *, IOUserClient **, unsigned)
+    __attribute__((weak_import));
+void boot_progress_stage(const char *s);
+volatile uint32_t ruan_metal_stage = 0;
+volatile int ruan_metal_status = -1;
+volatile uint32_t ruan_metal_registered = 0;
+volatile uint32_t native_adreno_metal_opens = 0;
+volatile uint32_t native_adreno_metal_property_reads = 0;
+char native_adreno_last_property[64] = {};
+char native_adreno_last_client[64] = {};
+uint32_t ruan_adreno_marks_seen[0x7000 / 32];
+static IOService *boston_accelerator;
+
+void native_adreno_note_property_read(const char *key) {
+	native_adreno_metal_property_reads = native_adreno_metal_property_reads + 1;
+	if (key) strlcpy(native_adreno_last_property, key, sizeof(native_adreno_last_property));
+}
+
+IOReturn native_adreno_new_user_client(IOService *provider, task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+    IOUserClient **handler, unsigned limit) {
+	if (handler) *handler = nullptr;
+	native_adreno_metal_opens = native_adreno_metal_opens + 1;
+	if (owningTask) {
+		proc_t p = (proc_t)get_bsdtask_info(owningTask);
+		if (p) proc_name(proc_pid(p), native_adreno_last_client, sizeof(native_adreno_last_client));
+	}
+	// Progress markers (open types 0x4147xxxx, xxxx < 0x7000) as a bitmap: the driver's own ring keeps only the newest 16.
+	if ((type >> 16) == 0x4147u && (type & 0xffffu) && (type & 0xffffu) < 0x7000u) {
+		const uint32_t v = type & 0xffffu;
+		__atomic_fetch_or(&ruan_adreno_marks_seen[v >> 5], 1u << (v & 31), __ATOMIC_RELAXED);
+	}
+	if (&ruan_adreno_driver_new_user_client)
+		return ruan_adreno_driver_new_user_client(provider, owningTask, securityID, type, properties, handler, limit);
+	if (!handler || !&native_adreno_user_client_create) return kIOReturnUnsupported;
+	IOUserClient *client = native_adreno_user_client_create(owningTask, securityID, type, properties);
+	if (!client) return kIOReturnNoMemory;
+	if (provider && !client->attach(provider)) {client->release(); return kIOReturnNotAttached;}
+	if (provider && !client->start(provider)) {client->detach(provider); client->release(); return kIOReturnError;}
+	*handler = client;
+	return kIOReturnSuccess;
+}
+
+static void boston_gpu_publish_accelerator(void) {
+	if (boston_accelerator) return;
+	if (!&native_adreno_accelerator_static_init || !&native_adreno_accelerator_allocate || !&native_adreno_accelerator_instance_size) {
+		ruan_metal_status = kIOReturnUnsupported;
+		return;
+	}
+	ruan_metal_stage = 1;
+	const int kext = OSKextLoadKextWithIdentifier("com.apple.iokit.IOGPUFamily");
+	if (kext != kIOReturnSuccess && kext != kOSReturnSuccess) {ruan_metal_status = kext; return;}
+	const OSSymbol *name = OSSymbol::withCString("IOAcceleratorES");
+	const OSMetaClass *parent = name ? OSMetaClass::getMetaClassWithName(name) : nullptr;
+	OSSafeReleaseNULL(name);
+	if (!parent || parent->getClassSize() != 136) {ruan_metal_status = kIOReturnNotFound; return;}
+	ruan_metal_stage = 2;
+	void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+	if (!handle) {ruan_metal_status = kIOReturnNoResources; return;}
+	native_adreno_accelerator_static_init();
+	ruan_metal_status = OSMetaClass::postModLoad(handle);
+	if (ruan_metal_status != kIOReturnSuccess && ruan_metal_status != kOSReturnSuccess) return;
+	if (native_adreno_accelerator_instance_size() != 136) {ruan_metal_status = kIOReturnInvalid; return;}
+	ruan_metal_stage = 3;
+	IOService *accelerator = native_adreno_accelerator_allocate();
+	if (!accelerator) {ruan_metal_status = kIOReturnNoMemory; return;}
+	if (!accelerator->init()) {accelerator->release(); ruan_metal_status = kIOReturnError; return;}
+	accelerator->setProperty("MetalPluginName", "NativeAdrenoMetal");
+	accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+	// Every Metal client gets this accelerator's user client in place of the sandbox verdict (zzw-native-adreno-sandbox-grant.patch).
+	accelerator->setProperty("NativeSandboxGrantProcess", "*");
+	ruan_metal_stage = 4;
+	if (!accelerator->attach(IOService::getPlatform())) {accelerator->release(); ruan_metal_status = kIOReturnNotAttached; return;}
+	accelerator->registerService();
+	boston_accelerator = accelerator;
+	ruan_metal_registered = 1;
+	ruan_metal_stage = 5;
+	ruan_metal_status = kIOReturnSuccess;
+}
+
 void native_legacy_display_late_probe(void) {
 	IOService *display = pendingLegacyDisplay;
 	if (!display) {
@@ -497,6 +586,8 @@ void native_legacy_display_late_probe(void) {
 		// up (offline-hid-input=1 offline-hid-home=1); package/UsbLink.cpp feeds it the hardware keys.
 		extern void native_hid_input_probe(void);
 		native_hid_input_probe();
+		// boston: the Metal accelerator (IOAcceleratorES -> NativeAdrenoMetal); its opens answer "not ready" until gpu 18 has run.
+		boston_gpu_publish_accelerator();
 		return native_legacy_display_checkpoint();  // nub, memory and ranges stay owned by the registry
 	}
 	native_legacy_stage = 6;

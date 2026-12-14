@@ -1,0 +1,39 @@
+diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
+index df72c78..9d516c0 100644
+--- a/NativeBridgeMetalFrontend.mm
++++ b/NativeBridgeMetalFrontend.mm
+@@ -889,7 +889,12 @@ static NSString *compileArgument(NSString *text) {
+ }
+ static NSString *compileArguments(MTLCompileOptions *options) {
+  NSMutableArray<NSString *> *arguments=[NSMutableArray arrayWithObjects:@"--driver-mode=metal",@"-x",@"metal",nil];
++#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
++ // iOS 16 (boston): Metal 3.0 is the newest language there (MTLLanguageVersion3_1 is iOS 17).
++ const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_0;
++#else
+  const NSUInteger version=options && options.languageVersion?(NSUInteger)options.languageVersion:(NSUInteger)MTLLanguageVersion3_1;
++#endif
+  const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
+  [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
+  const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
+diff --git a/bridge/patches/0065-ruan-ios-read-pages.patch b/bridge/patches/0065-ruan-ios-read-pages.patch
+new file mode 100644
+index 0000000..8721fa2
+--- /dev/null
++++ b/bridge/patches/0065-ruan-ios-read-pages.patch
+@@ -0,0 +1,16 @@
++ruan: 0064 defines copied::read_pages for Linux and macOS only, so the iOS 17 bridge (build-adreno-metal-bridge.py --target ios) fails
++with E0425; the macOS mach_vm_read_overwrite version serves iOS too.
++
++--- a/crates/metal2vulkan-runtime/src/copied.rs
+++++ b/crates/metal2vulkan-runtime/src/copied.rs
++@@ -2669,8 +2669,8 @@
++     true
++ }
++ 
++-/// [`read_pages`] on macOS.
++-#[cfg(target_os = "macos")]
+++/// [`read_pages`] on macOS and iOS (mach_vm_read_overwrite exists on both).
+++#[cfg(any(target_os = "macos", target_os = "ios"))]
++ pub(crate) fn read_pages(pages: NonNull<u8>, into: &mut [u8]) -> bool {
++     unsafe extern "C" {
++         /// `<mach/mach_init.h>`: the port of this process's task.

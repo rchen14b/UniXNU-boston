@@ -115,3 +115,5 @@ sm7435-smp-secondary.patch
 8796-boston-smp-trace.patch
 # boston: panic output (debug_putc) mirrored to the RAM log too
 8796-boston-panic-ramlog.patch
+# boston: built-in default boot-args (the 608-byte buffer is full); gpu-addon=1
+8796-boston-default-bootargs.patch

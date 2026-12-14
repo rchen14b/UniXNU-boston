@@ -1,0 +1,32 @@
+{
+  "source": "boston derive-accelerator-abi-20H392.py (static reads of the prelinked 20H392 kernel)",
+  "candidate_sha256": "8f05d5145ea3485d43cf5144d2c00b1abded81e107f84fa05314a85e49b043c6",
+  "original_iogpu_text_sha256": "34aea2cba7f617ae031c37411027b34380c68bbe1e1a17d6abbf3bbabcc777cf",
+  "metaclass": "0xfffffff006bb6448",
+  "superclass_metaclass": "0x0",
+  "instance_bytes": 136,
+  "vptr": "0xfffffff005fc9e78",
+  "virtual_entries": 168,
+  "operational_overrides": [],
+  "metadata_overrides": [
+    0,
+    1,
+    7
+  ],
+  "protected_compatible_constructor_aliases": [
+    "0xfffffff005b45228",
+    "0xfffffff005b45248"
+  ],
+  "nondeleting_destructor": "0xfffffff005b4526c",
+  "get_meta_class": "0xfffffff005b452b4",
+  "original_entry_sha256": {
+    "0xfffffff005b45228": "6ae3681f2b8b1b5a1029e6789b2d89a966855d729f505e079bc1c389d0816da7",
+    "0xfffffff005b45248": "125ae185010ba90753e406f60736d74c9ceb2e2067ffcd02e42b0eb08ecc95a3",
+    "0xfffffff005b4526c": "660b01d996c89acb817bd7f6724aa3ff21cac461430d6a49e9e634ed4b67e308",
+    "0xfffffff005b452b4": "3595b4814ad82ada70a4ce1c8b1837394856bf5f3428e79f6d29fcfd6ea8b42d"
+  },
+  "native_iogpu_instance_created": false,
+  "system_device_published": false,
+  "system_metal": false,
+  "original_desktop": false
+}

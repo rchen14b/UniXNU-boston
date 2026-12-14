@@ -9,6 +9,7 @@
 extern "C" {
 #endif
 int ruan_gpu_is_s5_ready(void) __attribute__((weak_import));
+void ruan_gpu_survey(void) __attribute__((weak_import));   // boot-time run: ruan-gpu=<mode> (boston default 18: driver + zap + publish)
 int ruan_gpu_run(unsigned mode, int (*trace)(void *, const char *), void *ctx) __attribute__((weak_import));
 int ruan_gpu_stream0_map_page(uint32_t va_addr, uint64_t pa_addr, uint32_t bytes) __attribute__((weak_import));
 void ruan_gpu_stream0_tlb_flush(void) __attribute__((weak_import));

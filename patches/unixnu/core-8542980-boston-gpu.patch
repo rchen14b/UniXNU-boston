@@ -1,0 +1,316 @@
+diff --git a/patches/mesa/turnip-darwin-open-report.patch b/patches/mesa/turnip-darwin-open-report.patch
+new file mode 100755
+index 0000000..788380a
+--- /dev/null
++++ b/patches/mesa/turnip-darwin-open-report.patch
+@@ -0,0 +1,76 @@
++diff --git a/src/freedreno/vulkan/tu_knl_darwin.cc b/src/freedreno/vulkan/tu_knl_darwin.cc
++--- a/src/freedreno/vulkan/tu_knl_darwin.cc
+++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
++@@ -6,6 +6,7 @@
++  */
++ 
++ #include <errno.h>
+++#include <stdarg.h>
++ #include <pthread.h>
++ #include <stdio.h>
++ #include <stdlib.h>
++@@ -188,6 +189,39 @@
++    return false;
++ }
++ 
+++/* ruan (patches/mesa/turnip-darwin-open-report.patch): an open failure as a text line in the driver's report row (USB `gpu`, R), sent as
+++ * progress-marker opens (type 0x41477ffe starts the line, 0x410000|0x70cc appends character cc), which the driver counts and refuses and
+++ * which need no connection: Metal clients only see VK_ERROR_INITIALIZATION_FAILED. */
+++/* ruan (rbu74): first-light flags for every process that loads Turnip on the A710 (system memory rendering, no UBWC, no LRZ), before any
+++ * instance reads TU_DEBUG; a process or the plugin's tu-debug= boot argument that set TU_DEBUG keeps its own. */
+++__attribute__((constructor)) static void
+++dw_default_tu_debug(void)
+++{
+++   setenv("TU_DEBUG", "sysmem,noubwc,nolrz", 0);
+++}
+++
+++static void
+++dw_report(const char *service_name, const char *fmt, ...)
+++{
+++   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service_name));
+++   if (!service)
+++      return;
+++   char text[64];
+++   va_list args;
+++   va_start(args, fmt);
+++   vsnprintf(text, sizeof(text), fmt, args);
+++   va_end(args);
+++   io_connect_t c = 0;
+++   if (IOServiceOpen(service, mach_task_self(), 0x41477ffeu, &c) == KERN_SUCCESS && c)
+++      IOServiceClose(c);
+++   for (unsigned i = 0; text[i] && i < 63; ++i) {
+++      c = 0;
+++      if (IOServiceOpen(service, mach_task_self(), 0x41477000u | (uint8_t)text[i], &c) == KERN_SUCCESS && c)
+++         IOServiceClose(c);
+++   }
+++   IOObjectRelease(service);
+++}
+++
++ static VkResult
++ dw_open_connection(struct tu_instance *instance)
++ {
++@@ -208,6 +242,8 @@
++ 
++    kern_return_t kr = IOServiceOpen(service, mach_task_self(), open_type, &dw.conn);
++    IOObjectRelease(service);
+++   if (kr != KERN_SUCCESS)
+++      dw_report(service_name, "TU %.12s open %x: %x", getprogname(), open_type, kr);
++    if (kr != KERN_SUCCESS) {
++       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                                "IOServiceOpen(%s, 0x%x) failed: 0x%x", service_name, open_type, kr);
++@@ -216,6 +252,7 @@
++    if (dw.tunnel && !dw_probe_selector()) {
++       IOServiceClose(dw.conn);
++       dw.conn = 0;
+++      dw_report(service_name, "TU %.12s no selector", getprogname());
++       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED, "no external-method selector is admitted for this process");
++    }
++ 
++@@ -227,6 +264,7 @@
++    if (kr != KERN_SUCCESS) {
++       IOServiceClose(dw.conn);
++       dw.conn = 0;
+++      dw_report(service_name, "TU %.12s query %x", getprogname(), kr);
++       return vk_startup_errorf(instance, VK_ERROR_INITIALIZATION_FAILED,
++                                "NativeAdreno query failed: 0x%x", kr);
++    }
+diff --git a/patches/mesa/turnip-fd710.patch b/patches/mesa/turnip-fd710.patch
+new file mode 100755
+index 0000000..7ff0ca2
+--- /dev/null
++++ b/patches/mesa/turnip-fd710.patch
+@@ -0,0 +1,85 @@
++diff --git a/src/freedreno/common/freedreno_devices.py b/src/freedreno/common/freedreno_devices.py
++index f74587c..6e9a106 100644
++--- a/src/freedreno/common/freedreno_devices.py
+++++ b/src/freedreno/common/freedreno_devices.py
++@@ -962,6 +962,80 @@ a740_raw_magic_regs = [
++         [A6XXRegs.REG_A6XX_UCHE_UNKNOWN_0E12, 0],
++     ]
++ 
+++# FD710/FD720 are A7XX Gen1 parts derived from A730 with lower
+++# core/cache counts. GMEM/hbb from downstream KGSL:
+++# 710=gen7_3_0 (chipid 0x07010000, LineageOS parrot/SM7435): 512K, hbb=15,
+++#   snapshot shader_blocks num_sps=1;
+++# 720=crow/SM7550 DT gen7_14_0 (qcom,adreno-gpu-gen7-14-0): 1M, hbb=15,
+++#   num_sps=2. Raw regs captured from blob .rd + cffdump per-SKU.
+++# RB_* magic all zero like A730, reuse a730_magic_regs.
+++a710_raw_magic_regs = [
+++        [A6XXRegs.REG_A6XX_UCHE_CACHE_WAYS, 0x00040004],
+++        [A6XXRegs.REG_A6XX_TPL1_DBG_ECO_CNTL, 0x01000000],
+++        [A6XXRegs.REG_A6XX_TPL1_DBG_ECO_CNTL1, 0x00000700],
+++
+++        [A6XXRegs.REG_A6XX_SP_CHICKEN_BITS, 0x00000400],
+++        [A6XXRegs.REG_A7XX_SP_CHICKEN_BITS_1, 0x00400400],
+++        [A6XXRegs.REG_A7XX_SP_CHICKEN_BITS_2, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_CHICKEN_BITS_3, 0x00000000],
+++
+++        [A6XXRegs.REG_A7XX_UCHE_UNKNOWN_0E10, 0x00000000],
+++        [A6XXRegs.REG_A7XX_UCHE_UNKNOWN_0E11, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_HLSQ_DBG_ECO_CNTL, 0x00000000],
+++        [A6XXRegs.REG_A6XX_SP_DBG_ECO_CNTL, 0x10000000],
+++
+++        [A6XXRegs.REG_A6XX_PC_MODE_CNTL, 0x00001f1f],
+++        [A6XXRegs.REG_A6XX_PC_DBG_ECO_CNTL, 0x20100000],
+++        [A6XXRegs.REG_A7XX_PC_UNKNOWN_9E24, 0x01fc7f00],
+++
+++        [A6XXRegs.REG_A7XX_VFD_DBG_ECO_CNTL, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_ISDB_CNTL, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_AE6A, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_HLSQ_TIMEOUT_THRESHOLD_DP, 0x00000080],
+++        [A6XXRegs.REG_A7XX_SP_HLSQ_DBG_ECO_CNTL_1, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_HLSQ_MODE_CNTL, 0x00000000],
+++
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB01, 0x00000001],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_AB22, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_B310, 0x00000000],
+++
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE2,   0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE2+1, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE4,   0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE4+1, 0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE6,   0x00000000],
+++        [A6XXRegs.REG_A7XX_SP_UNKNOWN_0CE6+1, 0x00000000],
+++
+++        [A6XXRegs.REG_A7XX_GRAS_ROTATION_CNTL, 0x00000000],
+++        [A6XXRegs.REG_A6XX_GRAS_DBG_ECO_CNTL,  0x00000800],
+++
+++        [A6XXRegs.REG_A7XX_RB_UNKNOWN_8E79, 0x00000000],
+++        [A6XXRegs.REG_A7XX_RB_LRZ_CNTL2, 0x00000000],
+++        [A6XXRegs.REG_A7XX_RB_CCU_DBG_ECO_CNTL, 0x00080000],
+++        [A6XXRegs.REG_A6XX_VPC_DBG_ECO_CNTL, 0x02000000],
+++        [A6XXRegs.REG_A6XX_UCHE_UNKNOWN_0E12, 0x03200000],
+++    ]
+++
+++add_gpus([
+++        GPUId(chip_id=0x07010000, name="FD710"), # KGSL, no speedbin data
+++        GPUId(chip_id=0xffff07010000, name="FD710"), # Default no-speedbin fallback
+++    ], A6xxGPUInfo(
+++        CHIP.A7XX,
+++        [a7xx_base, a7xx_gen1],
+++        num_ccu = 1,
+++        tile_align_w = 64,
+++        tile_align_h = 32,
+++        tile_max_w = 1024,
+++        tile_max_h = 1024,
+++        num_vsc_pipes = 32,
+++        cs_shared_mem_size = 32 * 1024,
+++        wave_granularity = 2,
+++        fibers_per_sp = 128 * 2 * 16,
+++        highest_bank_bit = 15,
+++        magic_regs = a730_magic_regs,
+++        raw_magic_regs = a710_raw_magic_regs,
+++    ))
+++
++ add_gpus([
++         # These are named as Adreno730v3 or Adreno725v1.
++         GPUId(chip_id=0x07030002, name="FD725"),
+diff --git a/scripts/build-adreno-metal-bridge.py b/scripts/build-adreno-metal-bridge.py
+index b8adef2..b5b3548 100644
+--- a/scripts/build-adreno-metal-bridge.py
++++ b/scripts/build-adreno-metal-bridge.py
+@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
+ PIN = json.loads((ROOT / 'scripts/data/gpu-metal-vulkan-inputs.json').read_text())['translator']['commit']
+ SOURCE = ROOT / '.cache/gpu-reference/metal2vulkan'
+ parser = argparse.ArgumentParser(description=__doc__)
+-parser.add_argument('--target', choices=['ios', 'ios27', 'macos27', 'host'], default='ios')
++parser.add_argument('--target', choices=['ios', 'ios16', 'ios27', 'macos27', 'host'], default='ios')
+ parser.add_argument('--source', type=Path, default=SOURCE, help='Use an exact pinned translator checkout and reuse its Cargo cache')
+ parser.add_argument('--manifest-only', action='store_true',
+                     help='write build/adreno-metal-bridge/Cargo.toml (patched source, fixtures) and stop before cargo, for `cargo fetch`')
+@@ -29,7 +29,8 @@ if subprocess.check_output(['git', '-C', str(SOURCE), 'rev-parse', 'HEAD'], text
+     raise SystemExit('Translator revision differs from the qualified source pin')
+ PATCHES = [ROOT / 'drivers/AdrenoMetal/bridge/patches' / name for name in [
+     '0063-main-optimizations-on-development-46e7cc96.patch',
+-    '0064-copies-leave-unreachable-pages-alone.patch']]
++    '0064-copies-leave-unreachable-pages-alone.patch',
++    '0065-ruan-ios-read-pages.patch']]   # ruan (UniXNU-Redmi-Pad-Pro-5G): read_pages for target_os ios
+ 
+ 
+ def git_tree(*steps):
+@@ -96,7 +97,7 @@ manifest.write_text('\n'.join([
+ if args.manifest_only:
+     print(manifest)
+     raise SystemExit(0)
+-triple = {'ios': 'aarch64-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
++triple = {'ios': 'aarch64-apple-ios', 'ios16': 'aarch64-apple-ios', 'ios27': 'arm64e-apple-ios', 'macos27': 'arm64e-apple-darwin', 'host': 'aarch64-apple-darwin'}[args.target]
+ ARM64E = args.target in ('ios27', 'macos27')
+ # arm64e has no prebuilt std: it is built from rust-src (RUSTC_BOOTSTRAP for -Z); the iPadOS 27 processes that load the plugin are arm64e.
+ cargo_path = shutil.which('cargo') or str(Path(os.environ.get('CARGO_HOME', Path.home() / '.cargo')) / 'bin/cargo')
+@@ -151,7 +152,7 @@ if args.reuse_current and final.is_file() and final.with_suffix('.a.json').is_fi
+             print('PASS: reused unchanged %s Rust bridge from component %s; frontend component %s' %
+                   (args.target, previous['component'], component_id))
+             raise SystemExit(0)
+-env = dict(os.environ, NMB_COMPONENT_ID=component_id, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
++env = dict(os.environ, NMB_COMPONENT_ID=component_id, NMB_RUNTIME_ID=runtime_id, NMB_FIXTURE_AIR=str(air), NMB_FC_AIR=str(fc_air), NMB_SCANOUT_AIR=str(scanout_air), IPHONEOS_DEPLOYMENT_TARGET='27.0' if args.target == 'ios27' else '16.0' if args.target == 'ios16' else '17.0', MACOSX_DEPLOYMENT_TARGET='27.0' if args.target == 'macos27' else '14.0')
+ if ARM64E:
+     env['RUSTC_BOOTSTRAP'] = '1'
+ target_dir = ROOT / 'build/m2v-target'
+diff --git a/scripts/build-adreno-metal-plugin.py b/scripts/build-adreno-metal-plugin.py
+index 2b66989..266f984 100644
+--- a/scripts/build-adreno-metal-plugin.py
++++ b/scripts/build-adreno-metal-plugin.py
+@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
+ # --target ios27: the arm64e build for iPadOS 27 (24A446), whose render server is an arm64e process.
+ # --target macos27: the arm64e build for macOS 27 (26C5035r), in the macOS bundle layout (Contents/MacOS).
+ parser = argparse.ArgumentParser(description=__doc__)
+-parser.add_argument('--target', choices=('ios', 'ios27', 'macos27'), default='ios')
++parser.add_argument('--target', choices=('ios', 'ios16', 'ios27', 'macos27'), default='ios')
+ parser.add_argument('--no-replay', action='store_true', help='omit the optional host simulation capture used by diagnostic probes')
+ parser.add_argument('--translator-source', type=Path, help='use an existing pinned and patched translator checkout')
+ parser.add_argument('--reuse-bridge', action='store_true', help='reuse the matching Rust archive for a frontend relink')
+@@ -28,7 +28,7 @@ args = parser.parse_args()
+ MACOS = args.target == 'macos27'
+ # IOS27 marks the arm64e builds (iPadOS 27 and macOS 27): pointer authentication, the PAC bridge and the arm64e checks.
+ IOS27 = args.target in ('ios27', 'macos27')
+-OUT = ROOT / 'build' / {'ios': 'adreno-metal-plugin', 'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}[args.target]
++OUT = ROOT / 'build' / {'ios': 'adreno-metal-plugin', 'ios16': 'adreno-metal-plugin16', 'ios27': 'adreno-metal-plugin27', 'macos27': 'adreno-metal-plugin-macos27'}[args.target]
+ bundle = OUT / 'NativeAdrenoMetal.bundle'
+ # macOS bundles keep the executable in Contents/MacOS; Turnip stays beside it (turnip::libraryPath).
+ contents = bundle / 'Contents' if MACOS else bundle
+@@ -40,7 +40,7 @@ if OUT.exists():
+ code_dir.mkdir(parents=True)
+ resources.mkdir(parents=True, exist_ok=True)
+ sdk = subprocess.check_output(['xcrun', '--sdk', 'macosx' if MACOS else 'iphoneos', '--show-sdk-path'], text=True).strip()
+-base = ['xcrun', 'clang', '-target', {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target], '-isysroot', sdk, '-O2', '-g', '-Wall', '-Wextra', '-Werror',
++base = ['xcrun', 'clang', '-target', {'ios': 'arm64-apple-ios17.0', 'ios16': 'arm64-apple-ios16.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target], '-isysroot', sdk, '-O2', '-g', '-Wall', '-Wextra', '-Werror',
+         '-fstack-protector-strong']
+ source_hash = hashlib.sha256()
+ for path in sorted((ROOT / 'drivers/AdrenoMetal').rglob('*')):
+@@ -144,7 +144,7 @@ assert re.search(r'^Page size=4096$', turnip_detail, re.M)
+ (contents / 'Info.plist').write_bytes(plistlib.dumps(dict(
+     CFBundleIdentifier='org.blu-sharky.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal', CFBundlePackageType='BNDL',
+     CFBundleVersion='1', CFBundleShortVersionString='1', NSPrincipalClass='NativeAdrenoMetalDevice',
+-    **({'LSMinimumSystemVersion': '27.0'} if MACOS else {'MinimumOSVersion': '27.0' if IOS27 else '17.0'})), fmt=plistlib.FMT_XML))
++    **({'LSMinimumSystemVersion': '27.0'} if MACOS else {'MinimumOSVersion': '27.0' if IOS27 else '16.0' if args.target == 'ios16' else '17.0'})), fmt=plistlib.FMT_XML))
+ subprocess.run(['codesign', '--force', '--sign', '-', '--pagesize', '4096', '--identifier', 'org.blu-sharky.NativeAdrenoMetal',
+                 bundle], check=True)
+ subprocess.run(['codesign', '--verify', '--strict', bundle], check=True)
+diff --git a/scripts/build-turnip-darwin.py b/scripts/build-turnip-darwin.py
+index 62e2e0b..011f5b1 100644
+--- a/scripts/build-turnip-darwin.py
++++ b/scripts/build-turnip-darwin.py
+@@ -17,12 +17,12 @@ from mesa_patch_identity import validate_recorded_patches
+ 
+ ROOT = Path(__file__).resolve().parents[1]
+ parser = argparse.ArgumentParser(description=__doc__)
+-parser.add_argument('--target', choices=('host', 'ios', 'ios27', 'macos27'), default='host')
++parser.add_argument('--target', choices=('host', 'ios', 'ios16', 'ios27', 'macos27'), default='host')
+ parser.add_argument('--configure-only', action='store_true')
+ parser.add_argument('--builtin-pack', type=Path, help='Embed an exact-source/profile/GPU-bound own builtin pack; no runtime compiler fallback')
+ args = parser.parse_args()
+ SOURCE = ROOT / '.cache/mesa-work'
+-OUT = ROOT / {'host': 'build/mesa-tu', 'ios': 'build/mesa-tu-ios', 'ios27': 'build/mesa-tu-ios27', 'macos27': 'build/mesa-tu-macos27'}[args.target]
++OUT = ROOT / {'host': 'build/mesa-tu', 'ios': 'build/mesa-tu-ios', 'ios16': 'build/mesa-tu-ios16', 'ios27': 'build/mesa-tu-ios27', 'macos27': 'build/mesa-tu-macos27'}[args.target]
+ LOGS = ROOT / '.cache'
+ 
+ 
+@@ -60,12 +60,14 @@ options = ['-Dgallium-drivers=', '-Dvulkan-drivers=freedreno', '-Dfreedreno-kmds
+            '-Dllvm=disabled', '-Dshared-glapi=disabled', '-Dxmlconfig=disabled', '-Dshader-cache=enabled',
+            '-Dtools=', '-Dbuild-tests=false', '-Dvideo-codecs=', '-Dvulkan-layers=']
+ setup = [ROOT / '.cache/mesa-venv/bin/meson', 'setup', OUT, SOURCE, '--wrap-mode=nodownload']
+-if args.target in ('ios', 'ios27', 'macos27'):
++if args.target in ('ios', 'ios16', 'ios27', 'macos27'):
+     sdk_name = 'macosx' if args.target == 'macos27' else 'iphoneos'
+     sdk = read(['xcrun', '--sdk', sdk_name, '--show-sdk-path'])
+     find = lambda tool: read(['xcrun', '--sdk', sdk_name, '--find', tool])
+-    triple = {'ios': 'arm64-apple-ios17.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target]
++    # ios16: boston's iOS 16.7.16 (iPhone X image, arm64), from UniXNU-boston
++    triple = {'ios': 'arm64-apple-ios17.0', 'ios16': 'arm64-apple-ios16.0', 'ios27': 'arm64e-apple-ios27.0', 'macos27': 'arm64e-apple-macos27.0'}[args.target]
+     flags = ['-target', triple, '-isysroot', sdk, '-fstack-protector-strong']
++    link_flags = flags + (['-Wl,-fixup_chains'] if args.target == 'ios16' else [])   # ios16: ld emits no chained fixups below iOS 17 by default
+     cross = ROOT / ('build/mesa-tu-%s.cross' % args.target)
+     cross.parent.mkdir(exist_ok=True)
+     cross.write_text(
+@@ -73,8 +75,8 @@ if args.target in ('ios', 'ios27', 'macos27'):
+         % (find('clang'), find('clang++'), find('clang'), find('ar'), find('strip')) +
+         "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+         "[properties]\nneeds_exe_wrapper = true\n[built-in options]\n" +
+-        ''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args', 'c_link_args', 'cpp_link_args',
+-                                                    'objc_link_args')))
++        ''.join('%s = %r\n' % (k, flags) for k in ('c_args', 'cpp_args', 'objc_args')) +
++        ''.join('%s = %r\n' % (k, link_flags) for k in ('c_link_args', 'cpp_link_args', 'objc_link_args')))
+     setup += ['--cross-file', cross]
+     # Release with NDEBUG for the tablet: Mesa's default debugoptimized keeps assertions and NIR validation after
+     # every pass, which the tablet's pipeline makings paid for (int-143: 58 pipeline states took 68 s). The host
+diff --git a/scripts/data/adreno-compiler-inputs.json b/scripts/data/adreno-compiler-inputs.json
+index 4da200b..3300f8a 100644
+--- a/scripts/data/adreno-compiler-inputs.json
++++ b/scripts/data/adreno-compiler-inputs.json
+@@ -68,7 +68,9 @@
+   "patches/mesa/ir3-fragment-consts-leave-pipeline-space.patch",
+   "patches/mesa/turnip-shaders-shared-across-pipeline-caches.patch",
+   "patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch",
+-  "patches/mesa/turnip-darwin-bo-finish-clears-under-lock.patch"
++  "patches/mesa/turnip-darwin-bo-finish-clears-under-lock.patch",
++  "patches/mesa/turnip-fd710.patch",
++  "patches/mesa/turnip-darwin-open-report.patch"
+   ],
+   "integer_fma_reference": {
+     "repository": "https://github.com/ucb-bar/berkeley-softfloat-3",

@@ -1,0 +1,40 @@
+boston: built-in default boot-args (command line wins), after ruan's ruan-default-bootargs.patch: boston's 608-byte boot-args
+buffer is full. gpu-addon=1 (the GPU addon) and ruan-gpu=18 (the Adreno 710 at boot).
+
+--- a/pexpert/gen/bootargs.c	2026-12-13 22:15:26
++++ b/pexpert/gen/bootargs.c	2026-12-13 22:15:26
+@@ -186,6 +186,14 @@
+ 
+ 	return arg_found;
+ }
++
++/* boston: built-in default boot-args, looked up when an argument is not on the command line (the command line always wins).
++ * iOS's boot-args buffer holds 608 bytes and boston's own arguments fill it, so kernel-only settings that never change live
++ * here (after ruan's ruan-default-bootargs.patch). Userland reads only the real command line (kern.bootargs).
++ *   gpu-addon=1   the GPU addon of the payload (zzy-native-gpu-addon-mount.patch): Turnip, the Adreno Metal plugin and its
++ *                 launchd job, mounted over /System/Library/Extensions and /System/Library/LaunchDaemons
++ *   ruan-gpu=18   the Adreno 710 at boot (package/RuanGpuPower.c ruan_gpu_survey): power-up, zap secure exit, driver publish */
++static char boston_default_boot_args[] = "gpu-addon=1 ruan-gpu=18";
+ 
+ boolean_t
+ PE_parse_boot_argn(
+@@ -193,7 +201,8 @@
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE) ||
++	       PE_parse_boot_argn_internal(boston_default_boot_args, arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -202,7 +211,8 @@
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE) ||
++	       PE_parse_boot_argn_internal(boston_default_boot_args, arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)

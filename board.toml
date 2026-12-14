@@ -263,6 +263,9 @@ archives = [
   # patches/adreno/ and package/RuanAdrenoGlue.cpp (zap secure exit, GPU context on bank 2, native_adreno_publish), on top of
   # RuanGpuPower.c's power-up; force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES (boston_ios16_defconfig).
   "build-ruan-adreno.py",
+  # The Metal accelerator (package/NativeAdrenoAccelerator.cpp) bound to the 20H392 IOGPUFamily's IOAcceleratorES
+  # (scripts/data/ioaccelerator-base-abi-20H392.json); published by package/LegacyDisplayProbe.cpp.
+  "build-adreno-accelerator-20H392.py",
 ]
 
 [os_overrides."ios-16.7.16-20H392".kernel.prelink]
