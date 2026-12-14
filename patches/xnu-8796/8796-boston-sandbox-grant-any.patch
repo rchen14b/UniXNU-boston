@@ -1,0 +1,18 @@
+boston: NativeSandboxGrantProcess="*" grants every process (the ruan port's ruan-native-sandbox-grant-any.patch, re-anchored for
+8796). Without it backboardd's type-0x4147 opens of the Adreno accelerator take the sandbox's verdict (deny iokit-open-user-client
+RuanAdrenoDeviceUserClient, 0xe00002e2) and the Metal plugin's Turnip gets VK_ERROR_INITIALIZATION_FAILED (boston 2026-12-13).
+
+--- a/iokit/Kernel/IOUserClient.cpp	2026-12-13 22:33:16
++++ b/iokit/Kernel/IOUserClient.cpp	2026-12-13 22:33:16
+@@ -4254,6 +4254,11 @@
+ 		while (at[length] && at[length] != ',') {
+ 			++length;
+ 		}
++		/* boston (after the ruan port's ruan-native-sandbox-grant-any.patch): an entry "*" grants every process. The Adreno
++		 * accelerator (package/LegacyDisplayProbe.cpp) sets "*", so Metal clients (backboardd and the rest) reach its user client. */
++		if (length == 1 && at[0] == '*') {
++			return true;
++		}
+ 		/* A process name holds 16 characters, so a longer entry is compared by its first 16. */
+ 		if (length && 0 == strncmp(name, at, length < sizeof(name) - 1 ? length : sizeof(name) - 1)
+ 		    && (length >= sizeof(name) - 1 || name[length] == 0)) {

@@ -6,7 +6,7 @@ boston builds its kernel from the UniXNU core at **8542980** (the Moto G Power 2
 | Patch | Apply in | What |
 | --- | --- | --- |
 | `core-8542980-boston-gpu.patch` | the core root | `--target ios16` (arm64-apple-ios16.0) for `build-turnip-darwin.py`, `build-adreno-metal-bridge.py` and `build-adreno-metal-plugin.py`; chained fixups for the iOS 16 Turnip link; the ruan port's Mesa patches `turnip-fd710.patch` (the Adreno 710 device entry, from Mesa main) and `turnip-darwin-open-report.patch`, recorded in `scripts/data/adreno-compiler-inputs.json`; the ruan bridge patch 0065 in the bridge's list |
-| `adrenometal-boston-ios16.patch` | `drivers/AdrenoMetal` (c9ebd2f) | Metal 3.0 as the default language below iOS 17; `bridge/patches/0065-ruan-ios-read-pages.patch` (ruan: `read_pages` for iOS) |
+| `adrenometal-boston-ios16.patch` | `drivers/AdrenoMetal` (c9ebd2f) | Metal 3.0 as the default language below iOS 17; no stderr `dup2` below iOS 17 (iOS 16's backboardd sandbox answers it with SIGKILL); the device open's exception or result in the `PUB no device` text; `bridge/patches/0065-ruan-ios-read-pages.patch` (ruan: `read_pages` for iOS) |
 
 The ruan patches come from [F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G](https://github.com/F-e-n-y-x/UniXNU-Redmi-Pad-Pro-5G)
 (`unixnu-ruan/patches/unixnu/core-local-8542980.patch`, BSD-2-Clause-Patent).

@@ -115,5 +115,7 @@ sm7435-smp-secondary.patch
 8796-boston-smp-trace.patch
 # boston: panic output (debug_putc) mirrored to the RAM log too
 8796-boston-panic-ramlog.patch
-# boston: built-in default boot-args (the 608-byte buffer is full); gpu-addon=1
+# boston: built-in default boot-args (the 608-byte buffer was full): ruan-gpu=18 and the display's offline-*/vsync
 8796-boston-default-bootargs.patch
+# boston: NativeSandboxGrantProcess="*" grants every process (the Adreno accelerator's Metal clients)
+8796-boston-sandbox-grant-any.patch

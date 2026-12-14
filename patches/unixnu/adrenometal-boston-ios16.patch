@@ -1,5 +1,38 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index ee72363..699f558 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -92,6 +92,7 @@ static Gpu *makeGpu(unsigned port) {
+ }
+ static std::string gCacheDirectory;   // the runtime's cache directory (the one that opened the device), exported by CacheExport.h
+ static bool gFillsSystemCache;        // the render server opened its device in the system shader cache's directory (SharedShaderCache.h)
++static char gOpenException[160];   // boston: the exception or result of the last device open attempt (PUB no device)
+ // Progress markers 0x68xx (GPU6): 6800 entered, 6801 Turnip found, 6802 device made, 6803 returned to the discovery, 68f1 no Turnip, 68f2 no device.
+ static unsigned gDiagBits;
+ // Reads of the render server's own state for the framebuffer-format question (diagnostic only, for the exact QuartzCore of the target image; a read
+@@ -614,13 +615,18 @@ static id deviceForPort(unsigned port) {
+                 device = native_bridge_metal_open(turnip, candidates[i], registryID, nullptr);
+             } @catch (NSException *exception) {
+                 device = nil;
++                // boston: say which exception ended the open (an iOS 17-only method called on iOS 16 shows here)
++                snprintf(gOpenException, sizeof gOpenException, "c%u %s: %s", i, exception.name.UTF8String ?: "?",
++                         exception.reason.UTF8String ?: "");
+             }
++            if (!device && !gOpenException[0]) snprintf(gOpenException, sizeof gOpenException, "c%u open nil", i);
+             if (device) {gpu->mark(0x6810 + i); gCacheDirectory = candidates[i]; gFillsSystemCache = i == 6;}   // which directory served
+         }
+         if (!device) {
+             gpu->mark(0x68f2);
+-            char text[64];
+-            snprintf(text, sizeof text, "PUB no device: %.40s", nmb_last_error());
++            char text[120];
++            const char *why = nmb_last_error();
++            snprintf(text, sizeof text, "PUB no device: %.50s", why && *why ? why : gOpenException);
+             streamText(*gpu, text);
+             return nil;
+         }
 diff --git a/NativeBridgeMetalFrontend.mm b/NativeBridgeMetalFrontend.mm
-index df72c78..9d516c0 100644
+index df72c78..d572596 100644
 --- a/NativeBridgeMetalFrontend.mm
 +++ b/NativeBridgeMetalFrontend.mm
 @@ -889,7 +889,12 @@ static NSString *compileArgument(NSString *text) {
@@ -15,6 +48,19 @@ index df72c78..9d516c0 100644
   const unsigned major=(unsigned)(version>>16),minor=(unsigned)(version&0xffff);
   [arguments addObject:[NSString stringWithFormat:major>=3?@"-std=metal%u.%u":@"-std=ios-metal%u.%u",major,minor]];
   const SEL modeSelector=sel_registerName("mathMode"),functionsSelector=sel_registerName("mathFloatingPointFunctions");
+@@ -5300,7 +5305,12 @@ extern "C" id native_bridge_metal_open(const char *loader,const char *cache,uint
+   const int fd=open(path.c_str(),O_WRONLY|O_CREAT|(renderStderr?O_APPEND:O_TRUNC)|O_CLOEXEC|O_NOFOLLOW,0600);
+   if(fd>=0) {
+    dprintf(fd,"native-metal runtime stderr boot=%s pid=%d\n",getenv("NATIVE_METAL_BOOT_SESSION")?:"unknown",getpid());
++#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && __IPHONE_OS_VERSION_MIN_REQUIRED < 170000
++   // iOS 16 (boston): backboardd's sandbox kills the process on dup2 (deny syscall-unix 90, SIGKILL); keep stderr as it is.
++   close(fd);
++#else
+    if(fd!=STDERR_FILENO){dup2(fd,STDERR_FILENO);close(fd);}
++#endif
+   }
+  }
+  gDevice=nmb_device_open(loader,cache);
 diff --git a/bridge/patches/0065-ruan-ios-read-pages.patch b/bridge/patches/0065-ruan-ios-read-pages.patch
 new file mode 100644
 index 0000000..8721fa2

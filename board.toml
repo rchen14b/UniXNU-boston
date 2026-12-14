@@ -275,8 +275,8 @@ tool = "scripts/emit-prelink-20H392.py"
 
 [os_overrides."ios-16.7.16-20H392".payload]
 volume = "BOSTONESP"
-# Kernel, ADT, trust cache and the packed Data seed.
-size_mib = 64
+# Kernel, ADT, trust cache, the packed Data seed and the GPU addon (Turnip + the Adreno Metal plugin, ~15 MB compressed).
+size_mib = 80
 # No entry probe: its stage hooks are laid out for the 10063 baseline kernel (scripts/patch-xnu-entry-probe.py).
 panic_screen = false
 # mediaserverd crash-looped on the G Power 2026 (same root image): CMCapture _FigPreloadShaders -> ret (see UniXNU-vegas26 board.toml).
@@ -294,7 +294,8 @@ kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic",
   # NO cpus=8: on XNU 8796 it hangs before bsd_init (boston and the G Power 2026). USB `smp` / `smptrace` show each core's start-up
   # (8796-boston-smp-trace.patch); smpmax=N (8796-boston-smpmax.patch) starts only cores 0..N-1.
   "smp=1", "armcpu-spi-ipi=0", "armcpu-self-ipi=1",
-  # diag=1: ArmCpu's per-core rows in the USB terminal's `cpu` (start-up step, PSCI result, timer and IPI counts).
+  # diag=1: ArmCpu's per-core `cpu` rows, the Adreno driver's command-buffer reader and the Metal plugin's diagnostics (SHENG_DIAG;
+  # its stderr redirect is skipped on iOS 16, whose backboardd sandbox answers dup2 with SIGKILL).
   "diag=1",
   # (Off for room: v26-proctrace=1, every exec/exit in the log; boston-hb=5, a heartbeat line every 5 s from package/UsbDebugCdc.cpp.
   # The USB terminal (ruan-usbdbg), its reboot command and the IONVRAM/AKSKernelServices resources are on by default.)
@@ -311,8 +312,9 @@ kernel_args = ["serial=3", "debug=0x14e", "-no_slto_panic",
   "memory-outside=3",
   # Display (GOP framebuffer behind IOMobileFramebufferLegacy, CPU copies) as on the G Power 2026 iOS 16 build (v26-disp=5 adds a
   # "v26 disp" status line every 5 s).
-  "offline-mobile-graphics-load=1", "offline-legacy-register=1", "offline-legacy-phase=4", "offline-legacy-gop=1",
-  "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "vsync=60",
+  # offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-phase=4 offline-legacy-gop=1 offline-legacy-pm=1
+  # offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-cpu-present=1 vsync=60 are built-in defaults
+  # (patches/xnu-8796/8796-boston-default-bootargs.patch): kernel-only, and the 608-byte buffer was full.
   "fb-wc=1",
   # HID publisher: the keys (package/BostonButtons.c) and, with sheng-touch-hid=1, the touch digitizer on the same device
   # (package/BostonTouch.c, the GT9916); both reach it through package/BostonInput.c.
