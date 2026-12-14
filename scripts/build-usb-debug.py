@@ -154,7 +154,9 @@ wifi_objs = [compile_cxx(SOURCE.parent / 'BostonWifiWpss.cpp', OUT / 'BostonWifi
 # boston: Bluetooth stages 1-3 (WCN399x on QUP1 SE5): survey, clocks + GENI loopback, rails + pulses + EDL version (USB `bt <stage>`)
 bt_objs = [compile_cxx(SOURCE.parent / 'BostonBluetooth.cpp', OUT / 'BostonBluetooth.o'),
            compile_c(SOURCE.parent / 'BostonGeniUart.c', OUT / 'BostonGeniUart.o', HAKIOS_C + ['-Wno-sign-conversion']),
-           compile_c(SOURCE.parent / 'BostonRpmhVote.c', OUT / 'BostonRpmhVote.o', HAKIOS_C + ['-Wno-sign-conversion'])]
+           compile_c(SOURCE.parent / 'BostonRpmhVote.c', OUT / 'BostonRpmhVote.o', HAKIOS_C + ['-Wno-sign-conversion']),
+           compile_c(SOURCE.parent / 'BostonBtFirmware.c', OUT / 'BostonBtFirmware.o', HAKIOS_C + ['-Wno-sign-conversion']),
+           compile_c(SOURCE.parent / 'BostonPartFile.c', OUT / 'BostonPartFile.o', HAKIOS_C + ['-Wno-sign-conversion'])]
 # boston: the Adreno 710 power-up (the ruan port's package/RuanGpuPower.c + AdrenoHfi.c, stages gpu 1..16 of the USB `gpu`
 # command). It embeds the GMU and SQE firmware from .cache/gpu-fw/RuanBuiltinFw.h (scripts/make-gpu-fw-header.py, vendor
 # firmware, never in git); without that header the GPU objects are left out and `gpu` answers "not built".

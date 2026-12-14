@@ -210,6 +210,8 @@ static const ShengAdspClient pmic_client = { pmic_state, pmic_receive };
 extern int boston_adsp_start(unsigned mode);
 extern void boston_adsp_firmware(const char *name);
 extern int boston_adsp_dump(int force);
+extern int boston_adsp_variant(void);
+extern void boston_adsp_heartbeat(void);
 extern volatile int32_t native_adsp_stats[16];
 extern char native_adsp_text[96];
 extern volatile int32_t native_qrtr_stats[16];   /* ShengQrtr.c: the IPC router on IPCRTR and its service locator */
@@ -244,12 +246,19 @@ boston_audio_command(const char *args, char *out, size_t size)
 	if (!tlmm) tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	if (!tlmm) { snprintf(out, size, "[usb] AUDIO: TLMM not mapped\r\n"); return 0; }
 	if (!strcmp(args, "amps")) { amps_probe(out, size); return 0; }
-	if (!strcmp(args, "adsp")) {   /* boot the audio DSP from modem_a's adsp.mdt and bring its GLINK up (once per boot). Never adsp2:
-	                                  * that variant (netrani.adsp2) froze the phone and killed its USB on 2026-12-14 */
+	if (!strcmp(args, "adsp") || !strcmp(args, "adsp pmic")) {
+		/* boot the audio DSP and bring its GLINK up (once per boot). The image is chosen as stock chooses it: the qfprom adsp_variant
+		 * cell, 4 -> adsp2 (boston), else adsp. `audio adsp pmic` also accepts the DSP's PMIC channels (listeners only). */
+		const int variant = boston_adsp_variant();
+		boston_adsp_firmware(variant == 4 ? "adsp2" : "adsp");
+		printf("boston audio: adsp variant fuse %d -> %s\n", variant, variant == 4 ? "adsp2" : "adsp");
 		const int rc = boston_adsp_start(2);
 		if (!rc) {
-			sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &pmic_client, (void *)(uintptr_t)0);
-			sheng_adsp_channel("PMIC_LOGS_ADSP_APPS", 2048, 4, 0, &pmic_client, (void *)(uintptr_t)1);
+			boston_adsp_heartbeat();
+			if (!strcmp(args, "adsp pmic")) {
+				sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &pmic_client, (void *)(uintptr_t)0);
+				sheng_adsp_channel("PMIC_LOGS_ADSP_APPS", 2048, 4, 0, &pmic_client, (void *)(uintptr_t)1);
+			}
 		}
 		if (rc) snprintf(out, size, "[usb] AUDIO adsp: not started (%d)\r\n", rc);
 		else snprintf(out, size, "[usb] AUDIO adsp: started; `audio` shows the stage\r\n");

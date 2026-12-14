@@ -65,6 +65,12 @@ unsigned boston_bt_geni_oversampling(void);
 int boston_bt_geni_open(uint32_t baud, enum boston_bt_flow flow, bool loopback);
 /* Baud/flow change: waits for the transmitter, stops and restarts the receiver around the change. */
 int boston_bt_geni_reconfigure(uint32_t baud, enum boston_bt_flow flow);
+/* Baud/flow change that may need another SE clock (3000000 x 16 = 48 MHz, 3200000 x 16 = 51.2 MHz, from GPLL0 even with the manual
+ * RCG; a DFS level instead when the RCG is in DFS mode and one divides exactly). The receiver is stopped and restarted around it;
+ * clocks_off undoes the RCG change as it undoes the first one. -EINVAL when no clock fits. */
+int boston_bt_geni_set_rate(uint32_t baud, enum boston_bt_flow flow);
+/* The engine's input clock now (0 when the clocks are off). */
+uint32_t boston_bt_geni_se_hz(void);
 /* Sends n bytes and waits (at most timeout_ms) until the engine reports the command done. -ETIMEDOUT cancels it. */
 int boston_bt_geni_write(const uint8_t *bytes, size_t n, unsigned timeout_ms);
 /* Drains what the RX FIFO holds now (never waits); returns the byte count stored (the rest is dropped and counted). */

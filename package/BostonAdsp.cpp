@@ -589,10 +589,11 @@ bool start() {
     qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
     // boston: the entries Android's kernel adds to this item before the DSP starts (live DT smp2p-adsp): "sleepstate" (smp2p_sleepstate:
-    // bit 0 set = the application processors are awake; the DSP's power and sensor code reads it) and "rdbg" (remote debug, 0).
+    // bit 12 set = the application processors are awake, as boston's stock module writes it; the DSP's power and sensor code reads it)
+    // and "rdbg" (remote debug, 0).
     {
         const int sleep = qcom_smp2p_add_entry(&gP2p, "sleepstate");
-        if (sleep >= 0) qcom_smp2p_update(&gP2p, sleep, 1u, 1u);
+        if (sleep >= 0) qcom_smp2p_update(&gP2p, sleep, 1u << 12, 1u << 12);
         (void)qcom_smp2p_add_entry(&gP2p, "rdbg");
     }
     stage(StSmp2p);
@@ -801,6 +802,34 @@ extern "C" int boston_adsp_dump(int force) {
     return 0;
 }
 extern "C" void sheng_qrtr_start(void);   // ShengQrtr.c: the IPC router on "IPCRTR" and the service locator the DSP's domains ask
+// boston: which ADSP image this chip boots, as the stock adsp-loader decides it (live DT qcom,adsp-loader: adsp-fw-bit-values <4>,
+// adsp-fw-names "adsp2.mdt"; nvmem cell adsp_variant: qfprom 0x221c8000 + 0x117, bits 2..7): variant 4 -> adsp2, otherwise adsp.
+// boston reads 4 (its stock Android runs netrani.adsp2, ramdumps); adsp.mdt declares other island memory and faults ~40 ms after ready.
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern "C" int boston_adsp_variant(void) {
+    static int variant = -2;   // read once; the same mapping kind RuanGpuPower.c uses for the GPU speed bin in this block
+    if (variant != -2) return variant;
+    const vm_offset_t q = ml_io_map_unmappable((vm_offset_t)0x221c8000, 0x1000, 7);
+    if (!q) return variant = -1;
+    const uint32_t word = *reinterpret_cast<volatile uint32_t *>(q + 0x114);   // bytes 0x114..0x117
+    return variant = (int)(((word >> 24) & 0xff) >> 2) & 0x3f;
+}
+// A line every second for the first minute after the start (goes to the RAM log too), so a stop or reset shows what came before it.
+namespace {
+void heartbeatThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "boston-adsp-hb");
+    for (unsigned t = 1; t <= 60; ++t) {
+        IOSleep(1000);
+        const volatile int32_t *s = native_adsp_stats;
+        printf("boston adsp hb %us: stage %d slave %#x irq %d glink %d/%d chan %#x unserved %d [%s] | %s\n", t, s[0], s[3], s[2], s[9], s[10], s[11],
+               boston_adsp_diag[3], boston_adsp_opens, native_adsp_text);
+    }
+}
+}  // namespace
+extern "C" void boston_adsp_heartbeat(void) {
+    thread_t thread = nullptr;
+    if (kernel_thread_start(heartbeatThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+}
 extern "C" void boston_adsp_firmware(const char *name) {if (!native_adsp_stats[0] && name && *name) gFwName = name;}
 extern "C" int boston_adsp_start(unsigned mode) {
     if (native_adsp_stats[0]) return -16;  // started already (or failed: the stats say where)

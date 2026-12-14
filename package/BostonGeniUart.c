@@ -21,6 +21,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void IODelay(unsigned microseconds);
+extern void IOSleep(unsigned milliseconds);
 
 /* ---- GCC (gcc-parrot.c, through RuanGeniUart.h) ---- */
 #define GCC_SIZE                0x80000UL
@@ -44,6 +45,17 @@ extern void IODelay(unsigned microseconds);
 #define SRC_HZ_GPLL0            600000000u
 #define SRC_HZ_GPLL0_EVEN       300000000u
 #define TARGET_HZ               7372800u        /* 115200 x 16 x 4, 2400 x 16 x 192 */
+
+/* The SE clocks the manual RCG makes from GPLL0 even (300 MHz) x M / N (RuanGeniUart.c's table: gcc-parrot's 7.3728 and 48 MHz
+ * entries, and 51.2 MHz as asteroids runs its WCN6750; all under the 75 MHz low-corner limit, so no CX vote is needed). */
+static const struct {
+	uint32_t hz;
+	uint16_t m, n;
+} manual_rates[] = {
+	{TARGET_HZ, 384, 15625},        /* 2400 .. 921600 baud x 16 */
+	{48000000u, 4, 25},             /* 3000000 x 16 (also 1000000, 1500000) */
+	{51200000u, 64, 375},           /* 3200000 x 16 */
+};
 
 /* ---- GENI serial engine ---- */
 #define SE_SIZE                 0x4000UL
@@ -340,11 +352,11 @@ pick_dfs_level(uint32_t *hz)
 	return best;
 }
 
-/* RuanGeniUart.c's manual M/N for 7.3728 MHz from GPLL0 even (300 MHz x 384 / 15625), dual-edge mode, divider 1. */
+/* RuanGeniUart.c's manual M/N from GPLL0 even (300 MHz x m / n), dual-edge mode, divider 1: manual_rates[rate]. */
 static int
-program_manual_rcg(uint32_t *hz)
+program_manual_rcg(unsigned rate, uint32_t *hz)
 {
-	const uint32_t root = GCC_QUP1_S5_RCG, m = 384, n = 15625;
+	const uint32_t root = GCC_QUP1_S5_RCG, m = manual_rates[rate].m, n = manual_rates[rate].n;
 
 	gwr(root + RCG_DFSR, grd(root + RCG_DFSR) & ~1u);
 	if (grd(root + RCG_DFSR) & 1u) {
@@ -360,7 +372,7 @@ program_manual_rcg(uint32_t *hz)
 		last_error = "the SE5 RCG update never finished";
 		return -ETIMEDOUT;
 	}
-	*hz = TARGET_HZ / ((grd(GCC_QUP1_S5_DIV) & 0xfu) + 1u);
+	*hz = manual_rates[rate].hz / ((grd(GCC_QUP1_S5_DIV) & 0xfu) + 1u);
 	return 0;
 }
 
@@ -415,7 +427,7 @@ boston_bt_geni_clocks_on(uint32_t *se_hz)
 	if (clk.dfsr_orig & 1u) clk.dfs_level = pick_dfs_level(&hz);
 	if (clk.dfs_level < 0) {
 		clk.dfs_changed = (clk.dfsr_orig & 1u) != 0;
-		rc = program_manual_rcg(&hz);
+		rc = program_manual_rcg(0, &hz);
 		if (rc) {
 			boston_bt_geni_clocks_off();
 			return rc;
@@ -688,6 +700,91 @@ boston_bt_geni_reconfigure(uint32_t baud, enum boston_bt_flow flow)
 	return rc;
 }
 
+/* The SE clock for baud: a DFS level that divides exactly when the RCG is in DFS mode, else the lowest manual rate that does. */
+static int
+pick_rate(uint32_t baud, int *dfs_level, int *manual)
+{
+	const uint32_t sample = baud * clk.oversampling;
+	*dfs_level = -1;
+	*manual = -1;
+	if (!baud || sample / clk.oversampling != baud) return -EINVAL;
+	if (grd(GCC_QUP1_S5_RCG + RCG_DFSR) & 1u) {
+		const uint32_t post = (grd(GCC_QUP1_S5_DIV) & 0xfu) + 1u;
+		uint32_t best_hz = 0;
+		for (unsigned l = 0; l < 8; l++) {
+			const uint32_t rate = rcg_hz(grd(GCC_QUP1_S5_RCG + RCG_PERF_CFG(l)), grd(GCC_QUP1_S5_RCG + RCG_PERF_M(l)),
+			    grd(GCC_QUP1_S5_RCG + RCG_PERF_N(l))) / post;
+			if (!rate || rate % sample || rate / sample > 4095u) continue;
+			if (*dfs_level < 0 || rate < best_hz) {
+				*dfs_level = (int)l;
+				best_hz = rate;
+			}
+		}
+		if (*dfs_level >= 0) return 0;
+	}
+	for (unsigned i = 0; i < sizeof(manual_rates) / sizeof(manual_rates[0]); i++) {
+		if (manual_rates[i].hz % sample == 0 && manual_rates[i].hz / sample <= 4095u) {
+			*manual = (int)i;
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+int
+boston_bt_geni_set_rate(uint32_t baud, enum boston_bt_flow flow)
+{
+	int dfs_level, manual, rc;
+	uint32_t hz = 0;
+
+	if (!uart.open || !clk.on) return -ENXIO;
+	rc = pick_rate(baud, &dfs_level, &manual);
+	if (rc) {
+		last_error = "no SE clock for that baud rate";
+		return rc;
+	}
+	/* Already there: only the line settings change. */
+	if ((dfs_level >= 0 && dfs_level == clk.dfs_level) ||
+	    (manual >= 0 && clk.dfs_level < 0 && clk.se_hz == manual_rates[manual].hz / ((grd(GCC_QUP1_S5_DIV) & 0xfu) + 1u)))
+		return boston_bt_geni_reconfigure(baud, flow);
+	if (!wait_bits(srd, GENI_STATUS, STATUS_M_ACTIVE, 0, 50000)) (void)stop_tx();
+	rc = stop_rx();
+	if (rc) {
+		last_error = "the receiver does not stop";
+		return rc;
+	}
+	if (dfs_level >= 0) {
+		const uint32_t post = (grd(GCC_QUP1_S5_DIV) & 0xfu) + 1u;
+		if (!clk.clk_sel_saved) {
+			clk.clk_sel_orig = srd(GENI_CLK_SEL);
+			clk.clk_sel_saved = true;
+		}
+		hz = rcg_hz(grd(GCC_QUP1_S5_RCG + RCG_PERF_CFG((unsigned)dfs_level)), grd(GCC_QUP1_S5_RCG + RCG_PERF_M((unsigned)dfs_level)),
+		    grd(GCC_QUP1_S5_RCG + RCG_PERF_N((unsigned)dfs_level))) / post;
+	} else {
+		/* Leaving DFS mode (if it was on) is undone by clocks_off, as for the first source choice. */
+		if (clk.dfsr_orig & 1u) clk.dfs_changed = true;
+		rc = program_manual_rcg((unsigned)manual, &hz);
+		if (rc) {
+			start_rx();
+			return rc;
+		}
+	}
+	clk.dfs_level = dfs_level;
+	clk.se_hz = hz;
+	rc = configure_line(baud, flow);
+	start_rx();
+	printf("boston bt uart: SE5 now %u Hz (%s %d) for %u baud: %d\n", hz, dfs_level >= 0 ? "DFS level" : "manual RCG",
+	    dfs_level >= 0 ? dfs_level : manual, baud, rc);
+	return rc;
+}
+
+uint32_t
+boston_bt_geni_se_hz(void)
+{
+	return clk.on ? clk.se_hz : 0;
+}
+
 int
 boston_bt_geni_write(const uint8_t *bytes, size_t n, unsigned timeout_ms)
 {
@@ -708,10 +805,13 @@ boston_bt_geni_write(const uint8_t *bytes, size_t n, unsigned timeout_ms)
 	swr(UART_TX_TRANS_LEN, (uint32_t)n);
 	swr(GENI_M_CMD0, UART_START_TX << OPCODE_SHIFT);
 	deadline = now_us() + 1000ull * timeout_ms;
+	/* Below 1 Mbaud a full FIFO (16 words) takes over 0.6 ms to drain (5.5 ms at 115200): sleep instead of spinning. */
+	const bool slow = uart.baud < 1000000u;
 	while (at < n) {
 		if ((srd(GENI_TX_FIFO_STATUS) & TX_FIFO_WC) >= uart.tx_depth) {
 			if (now_us() > deadline) goto timeout;
-			IODelay(5);
+			if (slow && n > 64) IOSleep(1);
+			else IODelay(5);
 			continue;
 		}
 		uint32_t word = 0;
@@ -729,7 +829,8 @@ boston_bt_geni_write(const uint8_t *bytes, size_t n, unsigned timeout_ms)
 		}
 		if (m & M_CMD_DONE) break;
 		if (now_us() > deadline) goto timeout;
-		IODelay(5);
+		if (slow && n > 64) IOSleep(1);
+		else IODelay(5);
 	}
 	swr(GENI_M_IRQ_CLEAR, m);
 	uart.stats.last_m_irq = m;
