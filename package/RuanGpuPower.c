@@ -14,6 +14,7 @@
 // a non-zero return skips that access (counted as an I/O error), so the last line zima holds names the access that hung or reset.
 #include <stdint.h>
 #include <string.h>
+#include <libkern/libkern.h>   // boston (xnu-8796): snprintf, which 10063 got through <string.h>
 #include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 #include "RuanGpuPowerBoard.h"
@@ -798,6 +799,7 @@ static void s2c(struct ruan_gpu_s2c *c, const struct ruan_gpu_s2b *b)
 #define RUAN_S3_POOL_STREAM0_PT_OFF   0x100000u  /* 256 KiB */
 #define RUAN_S3_POOL_STREAM0_PT_SIZE  0x040000u  /* 256 KiB */
 #define RUAN_S3_POOL_SQE_OFF          0x090000u  /* 64 KiB */
+#define RUAN_S3_POOL_SQE_MAX          0x10000u   /* the SQE slot (RB follows at 0xA0000) */
 #define RUAN_S3_POOL_RB_OFF           0x0A0000u  /* 32 KiB */
 #define RUAN_S3_POOL_MEMPTRS_OFF      0x0A8000u  /* 4 KiB */
 #define RUAN_S3_POOL_SCRATCH_OFF      0x0A9000u  /* 4 KiB */
@@ -816,6 +818,11 @@ static void s2c(struct ruan_gpu_s2c *c, const struct ruan_gpu_s2b *b)
 #define RUAN_S3_GPU_VA_SRC            0x60000000u
 #define RUAN_FB_PHYS                  0xb8000000ull
 #define RUAN_FB_SIZE                  0x01000000u   /* 16 MiB GOP Framebuffer */
+/* boston: the GOP framebuffer's geometry (bostonPkg: 1080x2400, rows of 1080 pixels = 4320 bytes; dizi's was 1600x2560). The
+ * gpu 14 and 16 self-tests draw into it, and the per-frame copy (LegacyDisplayProbe.cpp) checks surfaces against it. */
+#define RUAN_FB_WIDTH                 1080u
+#define RUAN_FB_HEIGHT                2400u
+#define RUAN_FB_STRIDE_PX             1080u
 
 struct ruan_gpu_s3_gx {
 	uint32_t gx_before, gx_after;
@@ -1468,7 +1475,8 @@ static void s3_cp_start(struct ruan_gpu_s3_cp *cp, struct ruan_gpu_s3_hw *h, str
 		sqe_fw_data = ruan_builtin_sqe_fw;
 		sqe_fw_size = sizeof(ruan_builtin_sqe_fw);
 	}
-	if (!sqe_fw_data || sqe_fw_size < 36304) {
+	// boston: its own a710_sqe.fw (NON-HLOS) is 35572 bytes, the tablets' 36308; any A710 SQE build is a few dozen KiB.
+	if (!sqe_fw_data || sqe_fw_size < 0x4000u || sqe_fw_size > RUAN_S3_POOL_SQE_MAX) {
 		strlcpy(cp->why, "SQE firmware not loaded (a710_sqe.fw)", sizeof cp->why);
 		return;
 	}
@@ -1774,9 +1782,8 @@ static void s4_fb_blit(struct ruan_gpu_s4_fb *fb, struct ruan_gpu_s3_blitter *bl
 	result_line("gpu s4_fb: draw test rectangle to GOP framebuffer (0x50000000 -> phys 0xb8000000)");
 	volatile uint32_t *rb = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_RB_OFF);
 
-	/* Draw a 60x24 vibrant neon magenta test box in top-right corner at (1520, 4) */
-	/* 1600x2560 32-bpp ARGB8888; stride = 1600 pixels = 6400 bytes */
-	const unsigned x_start = 1520;
+	/* Draw a 60x24 vibrant neon magenta test box in the top-right corner (boston: x 1000, rows of RUAN_FB_STRIDE_PX pixels) */
+	const unsigned x_start = RUAN_FB_WIDTH - 80u;
 	const unsigned y_start = 4;
 	const unsigned width = 60;
 	const unsigned height = 24;
@@ -1788,7 +1795,7 @@ static void s4_fb_blit(struct ruan_gpu_s4_fb *fb, struct ruan_gpu_s3_blitter *bl
 			strlcpy(fb->why, "ring full on s4_fb_blit", sizeof fb->why);
 			return;
 		}
-		uint32_t line_gpu_va = RUAN_S3_GPU_VA_FB + ((y_start + y) * 1600u + x_start) * 4u;
+		uint32_t line_gpu_va = RUAN_S3_GPU_VA_FB + ((y_start + y) * RUAN_FB_STRIDE_PX + x_start) * 4u;
 		rb[w++] = cp_type7_packet(CP_MEM_WRITE, 2 + width);
 		rb[w++] = line_gpu_va;
 		rb[w++] = 0;
@@ -1815,7 +1822,7 @@ static void s4_fb_blit(struct ruan_gpu_s4_fb *fb, struct ruan_gpu_s3_blitter *bl
 	if (fb_cpu) {
 		for (unsigned y = 0; y < height; y++) {
 			for (unsigned x = 0; x < width; x++) {
-				if (fb_cpu[(y_start + y) * 2560u + (x_start + x)] == color) matches++;
+				if (fb_cpu[(y_start + y) * RUAN_FB_STRIDE_PX + (x_start + x)] == color) matches++;
 			}
 		}
 		ml_io_unmap((vm_offset_t)fb_cpu, 0x1000000);
@@ -1944,10 +1951,10 @@ static void s5_fb_dma_blit(struct ruan_gpu_s5_fb *sfb, struct ruan_gpu_s5_m2m *m
 	}
 	clean_pool_range((uintptr_t)src_cpu, total_pixels * 4u);
 
-	/* Centered at (x=700, y=500) on portrait panel (1600x2560); stride is 1600 pixels = 6400 bytes */
-	const unsigned x_start = 700;
+	/* Centred horizontally, 500 rows down (boston: x 440), rows of RUAN_FB_STRIDE_PX pixels */
+	const unsigned x_start = (RUAN_FB_WIDTH - 200u) / 2u;
 	const unsigned y_start = 500;
-	const unsigned fb_stride_pixels = 1600;
+	const unsigned fb_stride_pixels = RUAN_FB_STRIDE_PX;
 
 	volatile uint32_t *rb = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_RB_OFF);
 
@@ -2543,58 +2550,11 @@ static volatile uint32_t s_gpu_last_int0, s_gpu_last_hw_fault;   /* last error s
 static volatile uint32_t s_gpu_blits_submitted = 0;
 static volatile uint32_t s_gpu_blits_retired = 0;
 
-int ruan_gpu_dma_blit_frame(uint32_t src_va, uint32_t dst_va, uint32_t total_dwords)
+/* The end of a fenced copy (ruan_gpu_dma_blit_frame, boston's ruan_gpu_dma_blit_rows): wait until the CP has read up to w and
+ * written fence seq, then check and clear RBBM errors and the stream-0 fault status. 0 when the copy retired cleanly. */
+static int blit_wait(uint32_t seq, unsigned w)
 {
-	if (!va[GPB_WIN_GPU]) return -1;
-
-	/* Chunk into segments <= 32768 dwords (128 KiB) to avoid hardware ROQ/DMA FIFO stalls */
-	const uint32_t max_chunk_dwords = 32768u;
-	uint32_t chunks = (total_dwords + max_chunk_dwords - 1u) / max_chunk_dwords;
-	if (chunks == 0) return -1;
-	unsigned needed_dwords = chunks * 6u + 1u /* WAIT_MEM_WRITES */ + 1u /* WAIT_FOR_ME */ + 4u /* MEM_WRITE */;
-
-	unsigned w = 0;
-	int res = ruan_ring_reserve(needed_dwords, &w);
-	if (res != 0) return res;
-
-	unsigned w_start = w;
-	volatile uint32_t *rb = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_RB_OFF);
 	volatile uint32_t *fence_ptr = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_FENCE_OFF);
-	uint32_t seq = ++s_gpu_blits_submitted;
-
-	uint32_t remaining = total_dwords;
-	uint32_t cur_src = src_va;
-	uint32_t cur_dst = dst_va;
-
-	while (remaining > 0) {
-		uint32_t cur_chunk = remaining > max_chunk_dwords ? max_chunk_dwords : remaining;
-		rb[w++] = cp_type7_packet(CP_MEMCPY, 5);
-		rb[w++] = cur_chunk;
-		rb[w++] = cur_src;
-		rb[w++] = 0;
-		rb[w++] = cur_dst;
-		rb[w++] = 0;
-
-		cur_src += cur_chunk * 4u;
-		cur_dst += cur_chunk * 4u;
-		remaining -= cur_chunk;
-	}
-
-	/* Wait for all DMA memory writes to commit before writing fence */
-	rb[w++] = cp_type7_packet(CP_WAIT_MEM_WRITES, 0);
-	rb[w++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
-
-	/* Write monotonic fence to scratch page */
-	rb[w++] = cp_type7_packet(CP_MEM_WRITE, 3);
-	rb[w++] = RUAN_S3_GPU_VA_FENCE;
-	rb[w++] = 0;
-	rb[w++] = seq;
-
-	clean_pool_range((uintptr_t)&rb[w_start], (w - w_start) * 4u);
-	if (w >= RUAN_CP_RB_DWORDS) w = 0;
-	s3_current_wptr = w;
-	(void)wr(NULL, GPB_WIN_GPU, RUAN_CP_RB_WPTR * 4u, w);
-
 	/* Poll for completion (typically ~1.2 ms for full 16 MB frame DMA copy) */
 	int completed = 0;
 	uint32_t rptr = 0, rbbm_status = 0;
@@ -2649,6 +2609,107 @@ int ruan_gpu_dma_blit_frame(uint32_t src_va, uint32_t dst_va, uint32_t total_dwo
 	s_gpu_blits_retired = seq;
 	__asm__ volatile("dsb sy" ::: "memory");
 	return 0;
+}
+
+int ruan_gpu_dma_blit_frame(uint32_t src_va, uint32_t dst_va, uint32_t total_dwords)
+{
+	if (!va[GPB_WIN_GPU]) return -1;
+
+	/* Chunk into segments <= 32768 dwords (128 KiB) to avoid hardware ROQ/DMA FIFO stalls */
+	const uint32_t max_chunk_dwords = 32768u;
+	uint32_t chunks = (total_dwords + max_chunk_dwords - 1u) / max_chunk_dwords;
+	if (chunks == 0) return -1;
+	unsigned needed_dwords = chunks * 6u + 1u /* WAIT_MEM_WRITES */ + 1u /* WAIT_FOR_ME */ + 4u /* MEM_WRITE */;
+
+	unsigned w = 0;
+	int res = ruan_ring_reserve(needed_dwords, &w);
+	if (res != 0) return res;
+
+	unsigned w_start = w;
+	volatile uint32_t *rb = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_RB_OFF);
+	uint32_t seq = ++s_gpu_blits_submitted;
+
+	uint32_t remaining = total_dwords;
+	uint32_t cur_src = src_va;
+	uint32_t cur_dst = dst_va;
+
+	while (remaining > 0) {
+		uint32_t cur_chunk = remaining > max_chunk_dwords ? max_chunk_dwords : remaining;
+		rb[w++] = cp_type7_packet(CP_MEMCPY, 5);
+		rb[w++] = cur_chunk;
+		rb[w++] = cur_src;
+		rb[w++] = 0;
+		rb[w++] = cur_dst;
+		rb[w++] = 0;
+
+		cur_src += cur_chunk * 4u;
+		cur_dst += cur_chunk * 4u;
+		remaining -= cur_chunk;
+	}
+
+	/* Wait for all DMA memory writes to commit before writing fence */
+	rb[w++] = cp_type7_packet(CP_WAIT_MEM_WRITES, 0);
+	rb[w++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
+
+	/* Write monotonic fence to scratch page */
+	rb[w++] = cp_type7_packet(CP_MEM_WRITE, 3);
+	rb[w++] = RUAN_S3_GPU_VA_FENCE;
+	rb[w++] = 0;
+	rb[w++] = seq;
+
+	clean_pool_range((uintptr_t)&rb[w_start], (w - w_start) * 4u);
+	if (w >= RUAN_CP_RB_DWORDS) w = 0;
+	s3_current_wptr = w;
+	(void)wr(NULL, GPB_WIN_GPU, RUAN_CP_RB_WPTR * 4u, w);
+
+	return blit_wait(seq, w);
+}
+
+/* boston: a strided copy for a source whose rows are padded past the destination's (an IOSurface row is 64-byte aligned, so a
+ * 1080-pixel surface row may be 4352 bytes while the GOP framebuffer's is 4320). One CP_MEMCPY per row, in batches of at most 512
+ * rows (6 dwords each), then one fence for the whole frame. A batch stays under half the ring: ruan_ring_reserve wraps only once the
+ * CP has read past the batch's length, and an idle ring sits at the old write pointer, which is above half the ring whenever a batch
+ * of under half needs to wrap. 1024-row batches (6144 dwords) never wrapped from an idle ring at 2751: every frame got -16 (EBUSY)
+ * and took the CPU copy (2026-12-13). */
+int ruan_gpu_dma_blit_rows(uint32_t src_va, uint32_t src_stride, uint32_t dst_va, uint32_t dst_stride, uint32_t row_dwords,
+    uint32_t rows)
+{
+	if (!va[GPB_WIN_GPU] || !rows || !row_dwords || row_dwords > 32768u) return -1;
+	volatile uint32_t *rb = (volatile uint32_t *)(void *)(pool_cpu + RUAN_S3_POOL_RB_OFF);
+	const uint32_t seq = ++s_gpu_blits_submitted;
+	unsigned w = 0;
+	for (uint32_t r = 0; r < rows;) {
+		const uint32_t n = rows - r > 512u ? 512u : rows - r;
+		const int res = ruan_ring_reserve(n * 6u, &w);
+		if (res != 0) return res;
+		const unsigned w_start = w;
+		for (uint32_t i = 0; i < n; i++, r++) {
+			rb[w++] = cp_type7_packet(CP_MEMCPY, 5);
+			rb[w++] = row_dwords;
+			rb[w++] = src_va + r * src_stride;
+			rb[w++] = 0;
+			rb[w++] = dst_va + r * dst_stride;
+			rb[w++] = 0;
+		}
+		clean_pool_range((uintptr_t)&rb[w_start], (w - w_start) * 4u);
+		if (w >= RUAN_CP_RB_DWORDS) w = 0;
+		s3_current_wptr = w;
+		(void)wr(NULL, GPB_WIN_GPU, RUAN_CP_RB_WPTR * 4u, w);
+	}
+	const int res = ruan_ring_reserve(6u, &w);
+	if (res != 0) return res;
+	const unsigned w_start = w;
+	rb[w++] = cp_type7_packet(CP_WAIT_MEM_WRITES, 0);
+	rb[w++] = cp_type7_packet(CP_WAIT_FOR_ME, 0);
+	rb[w++] = cp_type7_packet(CP_MEM_WRITE, 3);
+	rb[w++] = RUAN_S3_GPU_VA_FENCE;
+	rb[w++] = 0;
+	rb[w++] = seq;
+	clean_pool_range((uintptr_t)&rb[w_start], (w - w_start) * 4u);
+	if (w >= RUAN_CP_RB_DWORDS) w = 0;
+	s3_current_wptr = w;
+	(void)wr(NULL, GPB_WIN_GPU, RUAN_CP_RB_WPTR * 4u, w);
+	return blit_wait(seq, w);
 }
 
 int native_adreno_fences(uint32_t *submitted, uint32_t *retired)

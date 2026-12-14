@@ -86,6 +86,7 @@ extern volatile uint32_t native_legacy_gop_height __attribute__((weak_import));
 extern volatile uint32_t native_legacy_stage __attribute__((weak_import));
 extern volatile uint64_t native_legacy_copy_n __attribute__((weak_import));
 extern volatile uint64_t native_legacy_gpu_blits __attribute__((weak_import));
+extern volatile uint32_t boston_gpu_fb[6] __attribute__((weak_import));   // boston: LegacyDisplayProbe.cpp, the per-frame GPU copy
 extern volatile uint32_t native_legacy_gpu_last_ticks __attribute__((weak_import));
 
 extern volatile uint32_t ruan_metal_stage __attribute__((weak_import));
@@ -741,6 +742,12 @@ static void handleCommand(TerminalSession &s, const char *raw) {
                  &native_legacy_vsync_events ? (unsigned long long)native_legacy_vsync_events[4] : 0ULL,
                  &native_legacy_vsync_events ? (unsigned long long)native_legacy_vsync_events[5] : 0ULL);
         s.reply.writeStr(buf);
+        if (&boston_gpu_fb) {
+            // boston: the per-frame A710 copy (LegacyDisplayProbe.cpp native_legacy_gpu_offer). state 0 idle, 1 bring-up running, 2 ready, 3 failed.
+            snprintf(buf, sizeof(buf), "[usb] GPU FB: state=%u gpu16_rc=%d surfaces=%u row_copies=%u src_stride=%u failed=%u\r\n",
+                     boston_gpu_fb[0], (int)boston_gpu_fb[1], boston_gpu_fb[2], boston_gpu_fb[3], boston_gpu_fb[4], boston_gpu_fb[5]);
+            s.reply.writeStr(buf);
+        }
         if (&ruan_slot345_calls && &native_legacy_swapstat) {
             // rbu81: the family's 5 s swap-wait timeouts (slot 345), refused retirements, 1 s re-kicks, copy time (ticks), swapstat[0..15].
             size_t at = (size_t)snprintf(buf, sizeof(buf), "[usb] PACING slot345=%llu timeouts=%llu retire_refused=%llu rekicks=%llu copy_last=%llu copy_max=%llu stat",
@@ -795,7 +802,7 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         if (&ruan_gpu_dma_blit_frame) {
             __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
             for (uint32_t i = 0; i < count; i++) {
-                int rc = ruan_gpu_dma_blit_frame(0x50000000u, 0x50000000u, 1600 * 2560);
+                int rc = ruan_gpu_dma_blit_frame(0x50000000u, 0x50000000u, 1080 * 2400);   // boston: the whole 1080x2400 GOP frame
                 if (rc == 0) {
                     success++;
                     if (&native_legacy_gpu_blits) native_legacy_gpu_blits = native_legacy_gpu_blits + 1;

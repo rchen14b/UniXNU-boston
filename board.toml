@@ -332,7 +332,11 @@ owned_memory_outside_ranges = 16
 #   0x83FC00000+4M      not HLOS memory
 #   0x8BB300000+6M      not HLOS memory
 #   0x8BD700000+41M     not HLOS memory, up to the 0x8C0000000 bank
-owned_memory_outside_reserved = ["0x80000000:0x80000000", "0x83FC00000:0x400000", "0x8BB300000:0x600000", "0x8BD700000:0x2900000"]
+#   0x8B8B00000+16M     the GPU pool (package/RuanGmuBoard.h RUAN_GPU_POOL_BASE, as on ruan and dizi): GMU page tables, HFI
+#                       queues, rings and SQE. HLOS RAM on boston too (inside 0x840000000-0x8BB300000, above the window);
+#                       RuanGpuPower.c refuses to map it unless it is listed in /chosen/darwinboot-memory-outside-kept.
+owned_memory_outside_reserved = ["0x80000000:0x80000000", "0x83FC00000:0x400000", "0x8BB300000:0x600000", "0x8BD700000:0x2900000",
+                                 "0x8B8B00000:0x1000000"]
 
 [os_overrides."ios-16.7.16-20H392".adt.defaults.u32]
 sleep-disabled = 1

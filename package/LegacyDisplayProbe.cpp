@@ -176,12 +176,131 @@ void native_legacy_transfer_observed(IOReturn status, const void *, uint64_t byt
 	}
 }
 
-// vegas26: no GPU path; NativeLegacyDisplay copies every frame with the CPU.
+// boston: the A710 copies each frame into the GOP framebuffer (boot-arg fb-gpu-stream=1, OFF by default). Measured 2026-12-13: it works
+// (frames reach the panel through the GPU) but CP_MEMCPY is the CP's own microcode loop, about 87 ms per 1080x2400 frame against
+// 3.3 ms for the CPU copy, and some frames hit blit_wait's 250 ms timeout; the swap waits then time out and the screen stalls on
+// every wake. A real speed-up needs the A7xx 2D blit engine instead of CP_MEMCPY. Without the boot-arg every frame takes the CPU copy. Ported from dizi's iPadOS offer (package/dizi-ipados/LegacyDisplayProbe.cpp) for the 1080x2400 panel:
+//  - the GPU comes up once (package/RuanGpuPower.c gpu 16: GMU, GX, hw_init, CP and its self-tests) on a thread of its own, started
+//    by the first offered frame; until it is ready, and whenever a copy fails, the frame takes the CPU copy (the offer returns false);
+//  - each compositor surface's pages are mapped once into the GPU's stream-0 table (4 slots of 16 MiB from GPU VA 0x60000000, reused
+//    while the surface comes back), its cached lines are cleaned to memory, and one CP_MEMCPY writes the frame to GPU VA 0x50000000
+//    (the framebuffer at 0xB8000000). A surface whose rows are padded past 4320 bytes is copied one row per CP_MEMCPY;
+//  - the swap is completed through native_legacy_gpu_complete on a thread call, once NativeLegacyDisplay has left its gate.
+// The copy itself waits for the GPU's fence (RuanGpuPower.c blit_wait), so a frame is in the framebuffer when the swap completes.
+#include "UsbDebugGpuFrame.h"
+void flush_dcache64(addr64_t addr, unsigned count, int phys);
+void native_legacy_gpu_complete(void *display, int status);
+volatile uint64_t native_legacy_gpu_blits = 0;
+volatile uint32_t native_legacy_gpu_last_ticks = 0;
 volatile int native_legacy_gpu_last_fallback_reason = 0;
+// [0] bring-up state (0 not started, 1 running, 2 ready, 3 failed), [1] rc of gpu 16, [2] surfaces mapped, [3] row-by-row copies,
+// [4] last source stride, [5] copies that failed (fell back to the CPU)
+volatile uint32_t boston_gpu_fb[6];
 void native_legacy_gpu_fallback_observed(int status);
-bool native_legacy_gpu_offer(void *, IOMemoryDescriptor *, uint64_t, uint32_t, uint32_t, uint32_t) {
-	native_legacy_gpu_fallback_observed(-1);
-	return false;
+enum { BOSTON_FB_W = 1080, BOSTON_FB_H = 2400, BOSTON_FB_STRIDE = BOSTON_FB_W * 4, BOSTON_GPU_FB_VA = 0x50000000u,
+       BOSTON_GPU_SRC_VA = 0x60000000u, BOSTON_GPU_SLOT_BYTES = 0x01000000u, BOSTON_NGP_BGRX8888 = 1 };
+struct BostonGpuSlot {
+	IOMemoryDescriptor *descriptor;
+	IOMemoryMap *map;
+	uint32_t gpu_va;
+	uint64_t last_use;
+};
+static BostonGpuSlot boston_gpu_slots[4];
+static uint64_t boston_gpu_use;
+static thread_call_t boston_gpu_complete_call;
+
+static void boston_gpu_bringup(void *, wait_result_t) {
+	const int rc = ruan_gpu_run(16, NULL, NULL);
+	boston_gpu_fb[1] = (uint32_t)rc;
+	boston_gpu_fb[0] = rc == 0 && ruan_gpu_is_s5_ready() ? 2 : 3;
+}
+
+static void boston_gpu_deferred_complete(thread_call_param_t display, thread_call_param_t) {
+	native_legacy_gpu_complete((void *)display, 0);
+}
+
+static void boston_gpu_drop_slot(BostonGpuSlot &slot) {
+	if (slot.map) {slot.map->release(); slot.map = nullptr;}
+	if (slot.descriptor) {slot.descriptor->complete(); slot.descriptor->release(); slot.descriptor = nullptr;}
+	slot.gpu_va = 0;
+}
+
+bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t sourceStride, uint32_t width, uint32_t height,
+    uint32_t format) {
+	static int enabled = -1;
+	if (enabled < 0) {unsigned v = 0; PE_parse_boot_argn("fb-gpu-stream", &v, sizeof(v)); enabled = v == 1;}
+	if (!enabled) {native_legacy_gpu_fallback_observed(-1); return false;}
+	if (boston_gpu_fb[0] != 2) {
+		if (boston_gpu_fb[0] == 0 && &ruan_gpu_run && &ruan_gpu_is_s5_ready) {
+			thread_t thread;
+			boston_gpu_fb[0] = 1;
+			if (kernel_thread_start(boston_gpu_bringup, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+			else boston_gpu_fb[0] = 3;
+		}
+		native_legacy_gpu_fallback_observed(-2);
+		return false;
+	}
+	if (!memory || !display || width != BOSTON_FB_W || height != BOSTON_FB_H || format != BOSTON_NGP_BGRX8888 ||
+	    sourceStride < BOSTON_FB_STRIDE || sourceStride * height > BOSTON_GPU_SLOT_BYTES || memory->getLength() > BOSTON_GPU_SLOT_BYTES) {
+		native_legacy_gpu_fallback_observed(-4);
+		return false;
+	}
+	if (!boston_gpu_complete_call) boston_gpu_complete_call = thread_call_allocate(boston_gpu_deferred_complete, NULL);
+	if (!boston_gpu_complete_call) {native_legacy_gpu_fallback_observed(-8); return false;}
+	boston_gpu_fb[4] = (uint32_t)sourceStride;
+	boston_gpu_use++;
+	int index = -1;
+	for (int i = 0; i < 4; i++)
+		if (boston_gpu_slots[i].descriptor == memory) {index = i; break;}
+	if (index < 0) {   // a new surface: the least recently used slot (or an empty one) takes it
+		index = 0;
+		for (int i = 0; i < 4; i++) {
+			if (!boston_gpu_slots[i].descriptor) {index = i; break;}
+			if (boston_gpu_slots[i].last_use < boston_gpu_slots[index].last_use) index = i;
+		}
+		BostonGpuSlot &slot = boston_gpu_slots[index];
+		boston_gpu_drop_slot(slot);
+		const uint32_t base = BOSTON_GPU_SRC_VA + (uint32_t)index * BOSTON_GPU_SLOT_BYTES;
+		if (memory->prepare() != kIOReturnSuccess) {native_legacy_gpu_fallback_observed(-7); return false;}
+		bool ok = true;
+		for (IOByteCount offset = 0; offset < memory->getLength() && ok;) {
+			IOByteCount length = 0;
+			const addr64_t pa = memory->getPhysicalSegment(offset, &length, kIOMemoryMapperNone);
+			if (!pa || !length || ruan_gpu_stream0_map_page(base + (uint32_t)offset, pa, (uint32_t)length) != 0) ok = false;
+			offset += length;
+		}
+		if (!ok) {memory->complete(); native_legacy_gpu_fallback_observed(-7); return false;}
+		ruan_gpu_stream0_tlb_flush();
+		memory->retain();
+		slot.descriptor = memory;
+		slot.map = memory->map(kIOMapAnywhere | kIOMapReadOnly | kIOMapCopybackCache);
+		slot.gpu_va = base;
+		boston_gpu_fb[2] = boston_gpu_fb[2] + 1;
+	}
+	BostonGpuSlot &slot = boston_gpu_slots[index];
+	slot.last_use = boston_gpu_use;
+	// The compositor drew with the CPU: its lines may still be in the caches. Clean them so the GPU reads this frame from memory.
+	if (slot.map && slot.map->getVirtualAddress())
+		flush_dcache64((addr64_t)slot.map->getVirtualAddress(), (unsigned)slot.map->getLength(), false);
+	uint64_t t0, t1;
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t0));
+	int rc;
+	if (sourceStride == BOSTON_FB_STRIDE) {
+		rc = ruan_gpu_dma_blit_frame(slot.gpu_va, BOSTON_GPU_FB_VA, BOSTON_FB_W * BOSTON_FB_H);
+	} else {
+		rc = ruan_gpu_dma_blit_rows(slot.gpu_va, (uint32_t)sourceStride, BOSTON_GPU_FB_VA, BOSTON_FB_STRIDE, BOSTON_FB_W, BOSTON_FB_H);
+		boston_gpu_fb[3] = boston_gpu_fb[3] + 1;
+	}
+	__asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t1));
+	if (rc != 0) {
+		boston_gpu_fb[5] = boston_gpu_fb[5] + 1;
+		native_legacy_gpu_fallback_observed(rc);
+		return false;
+	}
+	native_legacy_gpu_blits = native_legacy_gpu_blits + 1;
+	native_legacy_gpu_last_ticks = (uint32_t)(t1 - t0);
+	thread_call_enter1(boston_gpu_complete_call, (thread_call_param_t)display);
+	return true;
 }
 
 void native_legacy_gpu_fallback_observed(int reason) {

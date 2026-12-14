@@ -23,7 +23,8 @@ and a backlight service. Its status and boot notes are kept in [docs/dizi-base.m
 | Display (GOP framebuffer), touch (GT9916, its firmware loaded at boot), power and volume keys | **works** (2026-12-12) |
 | All 8 CPU cores (`smp=1`) | **works** (2026-12-13): `cpu_ttep` written back to memory before CPU_ON, and plain GICv3 SGIs for IPIs (`armcpu-spi-ipi=0`); see the SMP notes in [board.toml](board.toml) |
 | Battery (level, charging and full state in the status bar) | **works** (2026-12-13): read-only from the PM7250B fuel gauge and charger over the SPMI observer channel (the ADSP still owns charging); see [package/BostonBattery.c](package/BostonBattery.c) |
-| GPU acceleration, Wi-Fi, Bluetooth, cellular | not yet |
+| Adreno 710 power-up (GMU firmware, HFI, GX, hw_init, SQE, command processor) | **works** (2026-12-13) over the USB `gpu 1..16` stages (ruan's package/RuanGpuPower.c with boston's own firmware); frames are still copied by the CPU: the CP_MEMCPY frame copy (`fb-gpu-stream=1`) is ~25x slower than the CPU copy and stalls the screen, so it is off |
+| GPU-accelerated drawing (2D blit engine, Metal), Wi-Fi, Bluetooth, cellular | not yet |
 
 What differs from dizi, to be measured on the phone first:
 - **Bootloader.** Motorola ABL (MBM 3.0) instead of Xiaomi's. The stock image format is the same as dizi's (boot.img
