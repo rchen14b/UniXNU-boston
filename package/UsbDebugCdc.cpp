@@ -1539,11 +1539,37 @@ static void usbDebugThread(void *arg, int waitResult) {
     uint64_t hbTick = 0;
     (void)PE_parse_boot_argn("boston-hb", &hbSeconds, sizeof(hbSeconds));
     if (hbSeconds > 600) hbSeconds = 600;
+    // boston: once the host has configured us, a link that drops and stays down is brought up again (PHY + controller, as the
+    // boot fallback below does), at most every 5 s. The audio DSP's charger domain (adsp2) runs USB charger detection about a second
+    // after it starts, which leaves this device invisible to the host; a plain unplug/replug comes back without it.
+    bool linkWasUp = false;
+    uint64_t linkDownSince = 0, linkLastReplug = 0;
+    unsigned linkRecoveries = 0;
 
     for (;;) {
         pollUsbEvents(*s);
 
         const uint64_t now = nowMs();
+        if (s->hw.configured) {
+            if (linkDownSince) IOLog("boston usb: link back after %llu ms (recoveries %u)\n", (unsigned long long)(now - linkDownSince), linkRecoveries);
+            linkWasUp = true;
+            linkDownSince = 0;
+        } else if (linkWasUp) {
+            if (!linkDownSince) {
+                linkDownSince = now;
+                IOLog("boston usb: link lost: dsts %08x dctl %08x qhs %08x events %u resets %u\n", s->hw.rd(DWC3_DSTS), s->hw.rd(DWC3_DCTL),
+                      s->hw.rd(QSCRATCH_HS_PHY_CTRL), s->hw.usbEvents, s->hw.usbResets);
+            } else if (now > linkDownSince + 3000ULL && now > linkLastReplug + 5000ULL) {
+                linkLastReplug = now;
+                ++linkRecoveries;
+                IOLog("boston usb: link down %llu ms: PHY + controller again (recovery %u; dsts %08x qhs %08x)\n",
+                      (unsigned long long)(now - linkDownSince), linkRecoveries, s->hw.rd(DWC3_DSTS), s->hw.rd(QSCRATCH_HS_PHY_CTRL));
+                s->hw.phyInitMode = 1u;
+                s->hw.wr(DWC3_DCTL, s->hw.rd(DWC3_DCTL) & ~DWC3_DCTL_RUN_STOP);
+                IOSleep(50);
+                (void)bringUpController(*s);
+            }
+        }
         if (hbSeconds && now >= hbTick) {
             if (hbTick) {
                 char ufs[320];

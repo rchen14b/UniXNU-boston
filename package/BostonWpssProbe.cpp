@@ -14,7 +14,10 @@
 //     section 2). Failures after auth_and_reset leave it as it is, and only `wifi stop` (stop()) shuts it down, handshake first.
 //   - One start per boot. A second start needs an acknowledged stop and boston-wifi-again=1 (boston-wifi-again=2 forces it, also when
 //     the WPSS's SMP2P item 617 is already there at the first start, i.e. something else ran the WPSS since the phone was reset).
-//   - The WiFi module hand-off (asteroids_wpss_qrtr_*, wifi=5) is left out for M1: the board's own QRTR router runs on the link.
+//   - M1: the board's own QRTR router runs on the link. M2 (`wifi up`, BostonWifiModule.cpp): the link is handed to the WiFi module
+//     (drivers/Ath12kWifi, ath10k build) as raw QRTR packets both ways (moduleAttach/moduleSend, as asteroids' asteroids_wpss_qrtr_*);
+//     the services the WPSS announced to the board's router are replayed to the module as NEW_SERVER control packets, since the
+//     module joins a link whose HELLO exchange is over.
 //
 // boston facts, live DT device_info/boston.dts (line):
 //   remoteproc-wpss@8a00000 "qcom,parrot-wpss-pas" (7803): memory-region wpss_region@85300000 + 0x1900000 (171), firmware-name
@@ -94,6 +97,21 @@ QcomGlinkChannel *gChannel;
 uint8_t *gIntents;
 QcomQrtr gQrtr;
 uint32_t gServicesLogged;
+
+// ---- the router link for the WiFi module (M2) ----
+// Packets for the WPSS from the module (any size up to our largest GLINK intent; QMI's board data chunks are 6 KiB), queued under a lock
+// by the module's thread and sent by this one; packets from the WPSS go to the module's rx callback (it copies them) on this thread.
+constexpr unsigned kModuleQueue = 32;
+constexpr uint32_t kModulePacketMax = kIntentSize;
+struct ModulePacket {uint8_t *data; uint32_t length;};
+ModulePacket gModuleQueue[kModuleQueue];
+unsigned gModuleHead, gModuleCount;
+IOLock *gModuleLock;
+void (*gModuleRx)(void *, const uint8_t *, uint32_t);
+void (*gModuleState)(void *, int);
+void *gModuleContext;
+bool gModuleReplay;                 // the services the board's router learnt are still to be given to the module
+uint32_t gModuleIn, gModuleOut, gModuleDropped;
 
 // Packets for the WPSS (the router's control answers). Only the host thread puts them in and takes them out.
 struct Packet {uint32_t length; uint8_t data[kPacket];};
@@ -232,17 +250,68 @@ void routerCounters() {
 }
 void channelState(void *, QcomGlinkChannel *, int up) {
     printf("boston wifi: glink: IPCRTR %s\n", up ? "up" : "down");
+    void (*const state)(void *, int) = __atomic_load_n(&gModuleState, __ATOMIC_ACQUIRE);
+    if (state) state(gModuleContext, up ? 1 : 0);   // the module says hello again itself
     if (!up) return;
     if (stats[0] >= StGlink && stats[0] < StChannel) stage(StChannel);
+    if (state) return;
     gQrtr.hello_sent = gQrtr.hello_received = 0;
     gQrtr.remote_count = 0;
     gQrtr.remote_node = QCOM_QRTR_NODE_BROADCAST;
     gServicesLogged = 0;
     qcom_qrtr_start(&gQrtr);
 }
+// QRTR v1 header words: version, type, src node, src port, confirm, size, dst node, dst port; a control packet's payload: cmd, service,
+// instance, node, port.
+bool listed(const char *list, const char *entry) {   // entry as one space-separated word of list
+    const size_t n = strlen(entry);
+    for (const char *w = list; *w;) {
+        if (!strncmp(w, entry, n) && (w[n] == ' ' || !w[n])) return true;
+        while (*w && *w != ' ') ++w;
+        while (*w == ' ') ++w;
+    }
+    return false;
+}
+void noteService(uint32_t service, uint32_t instance) {
+    char entry[24];
+    snprintf(entry, sizeof entry, "%x:%x", service, instance);
+    if (!listed(boston_wpss::services, entry)) {
+        if (boston_wpss::services[0]) strlcat(boston_wpss::services, " ", sizeof boston_wpss::services);
+        strlcat(boston_wpss::services, entry, sizeof boston_wpss::services);
+    }
+    if (service == kWlfwService) stats[14] = (int32_t)instance;
+}
 void channelReceive(void *, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+    // One load: moduleDetach (another thread) may clear it at any time; the module's rx stays callable after that.
+    void (*const rx)(void *, const uint8_t *, uint32_t) = __atomic_load_n(&gModuleRx, __ATOMIC_ACQUIRE);
+    if (rx) {
+        // The module has the link: everything goes to it. Control packets still feed the log's list of services.
+        rx(gModuleContext, data, length);
+        gModuleIn++;
+        stats[11] = stats[11] + 1;
+        uint32_t version = 0, type = 0, command = 0, service = 0, instance = 0;
+        if (length >= QCOM_QRTR_HEADER + 20) {
+            memcpy(&version, data, 4); memcpy(&type, data + 4, 4); memcpy(&command, data + QCOM_QRTR_HEADER, 4);
+            memcpy(&service, data + QCOM_QRTR_HEADER + 4, 4); memcpy(&instance, data + QCOM_QRTR_HEADER + 8, 4);
+            if (version == 1 && type == QCOM_QRTR_NEW_SERVER && command == QCOM_QRTR_NEW_SERVER) noteService(service, instance);
+        }
+        return;
+    }
     qcom_qrtr_receive(&gQrtr, data, length);
     routerCounters();
+}
+// The services the board's router learnt, as the NEW_SERVER control packets the WPSS's name service sent it: the module's router
+// joins after the HELLO exchange and may not be told again.
+void replayServices() {
+    void (*const rx)(void *, const uint8_t *, uint32_t) = __atomic_load_n(&gModuleRx, __ATOMIC_ACQUIRE);
+    if (!rx) return;
+    for (uint32_t i = 0; i < gQrtr.remote_count; ++i) {
+        uint32_t packet[8 + 5] = {1, QCOM_QRTR_NEW_SERVER, gQrtr.remote[i].node, QCOM_QRTR_PORT_CTRL, 0, 20, gQrtr.local_node,
+                                  QCOM_QRTR_PORT_CTRL, QCOM_QRTR_NEW_SERVER, gQrtr.remote[i].service, gQrtr.remote[i].instance,
+                                  gQrtr.remote[i].node, gQrtr.remote[i].port};
+        rx(gModuleContext, reinterpret_cast<const uint8_t *>(packet), sizeof packet);
+    }
+    printf("boston wifi: module: %u services replayed to the module (%s)\n", gQrtr.remote_count, boston_wpss::services);
 }
 void pumpSends() {
     while (gChannel && gChannel->up && gCount) {
@@ -250,6 +319,23 @@ void pumpSends() {
         if (qcom_glink_send(&gGlink, gChannel, p.data, p.length) != QcomGlinkOk) break;
         gHead = (gHead + 1) % kQueue;
         gCount--;
+    }
+    if (gModuleReplay && gChannel && gChannel->up) {gModuleReplay = false; replayServices();}
+    // Only this thread takes packets off the module's queue, so the head entry stays valid while the lock is dropped for the send.
+    while (gModuleLock && gChannel && gChannel->up) {
+        IOLockLock(gModuleLock);
+        const ModulePacket p = gModuleCount ? gModuleQueue[gModuleHead] : ModulePacket{nullptr, 0};
+        IOLockUnlock(gModuleLock);
+        if (!p.data) break;
+        const int rc = qcom_glink_send(&gGlink, gChannel, p.data, p.length);
+        if (rc == QcomGlinkAgain) break;
+        if (rc != QcomGlinkOk) {gModuleDropped++; printf("boston wifi: module: a %u-byte packet for the WPSS was dropped: %d\n", p.length, rc);}
+        else gModuleOut++;
+        IOLockLock(gModuleLock);
+        gModuleHead = (gModuleHead + 1) % kModuleQueue;
+        gModuleCount--;
+        IOLockUnlock(gModuleLock);
+        IOFreeData(p.data, p.length);
     }
 }
 
@@ -374,7 +460,7 @@ bool startGlink() {
 }  // namespace
 
 bool boston_wpss::running() {return gRunning;}
-bool boston_wpss::pending() {return gRunning && gCount != 0;}
+bool boston_wpss::pending() {return gRunning && (gCount != 0 || __atomic_load_n(&gModuleCount, __ATOMIC_ACQUIRE) != 0 || gModuleReplay);}
 bool boston_wpss::restartAllowed() {
     unsigned again = 0;
     if (gRunning) return false;
@@ -534,6 +620,8 @@ int boston_wpss::stop() {
         if (qcom_smp2p_update(&gP2p, gStop, kStopBit, 0)) kickSmp2p();   // taken back before the shutdown, as Linux does
     }
     if (acked) setFlags(kFlagStopAcked);
+    if (void (*const state)(void *, int) = __atomic_load_n(&gModuleState, __ATOMIC_ACQUIRE))
+        state(gModuleContext, 2);   // shutting down: ath10k's restart notifier (normally detached by now)
     int32_t x0 = 0;
     const int rc = H::pasShutdown(kPasWpss, &x0);
     stats[10] = x0;
@@ -565,3 +653,53 @@ int boston_wpss::stop() {
     printf("boston wifi: stop: clean (stop acknowledged, PAS shut down)\n");
     return 0;
 }
+
+// ---- the router link for the WiFi module (M2), BostonWifiModule.cpp ----
+// attach (any thread): from now on packets from the WPSS go to rx (on this file's thread; rx copies them), link changes to state (0 down,
+// 1 up, 2 the WPSS is being shut down), and the services the board's router learnt are replayed once. -19 before the WPSS is ready.
+int boston_wpss::moduleAttach(void (*rx)(void *, const uint8_t *, uint32_t), void (*state)(void *, int), void *context) {
+    if (!gRunning || stats[0] < StReady) return -19;
+    if (!gModuleLock && !(gModuleLock = IOLockAlloc())) return -12;
+    IOLockLock(gModuleLock);
+    gModuleContext = context;
+    __atomic_store_n(&gModuleState, state, __ATOMIC_RELEASE);
+    __atomic_store_n(&gModuleRx, rx, __ATOMIC_RELEASE);
+    gModuleReplay = true;
+    IOLockUnlock(gModuleLock);
+    H::wake();
+    printf("boston wifi: module: the QRTR link is handed to the WiFi module (the board's router stops answering)\n");
+    return 0;
+}
+// detach (any thread, the module stopped): the board's router has the link again; packets still queued for the WPSS are dropped.
+void boston_wpss::moduleDetach() {
+    if (!gModuleLock) return;
+    IOLockLock(gModuleLock);
+    __atomic_store_n(&gModuleRx, (void (*)(void *, const uint8_t *, uint32_t))nullptr, __ATOMIC_RELEASE);
+    __atomic_store_n(&gModuleState, (void (*)(void *, int))nullptr, __ATOMIC_RELEASE);
+    gModuleReplay = false;   // (the context is not cleared: a call that loaded rx/state just before stays valid)
+    while (gModuleCount) {
+        IOFreeData(gModuleQueue[gModuleHead].data, gModuleQueue[gModuleHead].length);
+        gModuleHead = (gModuleHead + 1) % kModuleQueue;
+        gModuleCount--;
+    }
+    IOLockUnlock(gModuleLock);
+    printf("boston wifi: module: detached (%u packets in, %u out, %u dropped)\n", gModuleIn, gModuleOut, gModuleDropped);
+}
+bool boston_wpss::moduleLinkUp() {return gRunning && gChannel && gChannel->up;}
+// One packet for the WPSS (any thread): 0 queued, -11 the queue is full, -7 too big, -19 not attached.
+int boston_wpss::moduleSend(const void *packet, uint32_t length) {
+    if (!gModuleLock || !__atomic_load_n(&gModuleRx, __ATOMIC_ACQUIRE)) return -19;
+    if (!length || length > kModulePacketMax) return -7;
+    uint8_t *copy = static_cast<uint8_t *>(IOMallocData(length));
+    if (!copy) return -12;
+    memcpy(copy, packet, length);
+    IOLockLock(gModuleLock);
+    const bool room = gModuleCount < kModuleQueue;
+    if (room) {gModuleQueue[(gModuleHead + gModuleCount) % kModuleQueue] = {copy, length}; gModuleCount++;}
+    IOLockUnlock(gModuleLock);
+    if (!room) {IOFreeData(copy, length); return -11;}
+    H::wake();
+    return 0;
+}
+bool boston_wpss::moduleAttached() {return __atomic_load_n(&gModuleRx, __ATOMIC_ACQUIRE) != nullptr;}
+void boston_wpss::moduleCounters(uint32_t *in, uint32_t *out, uint32_t *dropped) {*in = gModuleIn; *out = gModuleOut; *dropped = gModuleDropped;}

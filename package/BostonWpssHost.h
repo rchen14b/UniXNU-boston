@@ -16,6 +16,8 @@ constexpr uint32_t kIpccWpss = 24;
 void ring(uint32_t client, uint32_t signal);
 // Services the WPSS (boston_wpss::service) every few milliseconds until done(context) holds or ms pass; returns done(context).
 bool waitUntil(uint32_t ms, bool (*done)(void *), void *context);
+// Wakes the host thread (any thread): packets for the WPSS were queued.
+void wake();
 // The SMEM window; an item allocated in a partition under the TCSR hardware mutex (0, also when it exists, or a QcomSmem error);
 // an item's address (null when absent).
 const QcomSmem &smem();
@@ -57,5 +59,24 @@ void service();              // one polling pass (SMP2P, GLINK, QRTR); a no-op u
 bool running();              // between a successful auth_and_reset and the stop
 bool pending();              // packets wait for the WPSS
 bool restartAllowed();       // false once a start was tried this boot, unless the last stop was acknowledged and boston-wifi-again=1
+// M2: the WPSS's QRTR link for the WiFi module (BostonWifiModule.cpp), raw packets both ways. attach/detach/send from any thread;
+// rx and state are called on the host thread (rx copies; state: 0 link down, 1 up, 2 the WPSS is being shut down).
+int moduleAttach(void (*rx)(void *, const uint8_t *, uint32_t), void (*state)(void *, int), void *context);
+void moduleDetach();
+int moduleSend(const void *packet, uint32_t length);
+bool moduleLinkUp();
+bool moduleAttached();
+void moduleCounters(uint32_t *in, uint32_t *out, uint32_t *dropped);
 }  // namespace boston_wpss
+
+// BostonWifiModule.cpp: the WiFi module's thread ("boston-wlan"). Called by BostonWifiWpss.cpp.
+namespace boston_wlan {
+// mode 2: up to FW_READY (M2; ath10k's power-up of the copy engines is refused, nothing past QMI touches the chip), 3: on through
+// WMI ready to the wiphy (M3; needs the SMMU pass-through and the DMA window). 0 started, else negative.
+int start(unsigned mode);
+void requestStop();          // asks the thread to stop the module (nw_wifi_stop), then rails off, link detached
+bool running();              // the thread runs the module (from start until the stop is done)
+void statusLine(char *out, size_t size);
+unsigned logLine(unsigned i, char *out, unsigned len);   // the module's recent log lines, newest last; 0 when there is none
+}  // namespace boston_wlan
 #endif

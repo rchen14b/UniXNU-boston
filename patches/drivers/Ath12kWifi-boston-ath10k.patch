@@ -1,0 +1,1615 @@
+Ath12kWifi (UniXNU/Ath12kWifi 5f7f5a8) for boston: the module's ath10k build (Linux ath10k_snoc for the WCN39xx "Adrastea" whose
+WLAN firmware, WLAN.HL.3.4.3, runs on the WPSS), next to its ath12k build, which is unchanged in behaviour. Apply in drivers/Ath12kWifi:
+  git -C drivers/Ath12kWifi apply ../../patches/drivers/Ath12kWifi-boston-ath10k.patch
+Part 1: runtime hooks (include/nw_abi.h: struct nw_board snoc_* fields, NW_SNOC_* flags, nw_wifi_qrtr_*, nw_wifi_snoc_*; lx_pci.h /
+lx_os.h: platform_driver.shutdown and device_driver.of_match_table, as UniXNU-asteroids' Ath11kWifi; lx_rt.c: lx_log prints "%pV";
+tools/fetch-sources.py: non-cone sparse checkout and the locked commit of a moved branch, for git 2.55).
+Part 2: the ath10k build (tools/sources-ath10k.txt, tools/prepare-ath10k.sh, tools/apply-ath10k-patches.py,
+tools/patches/ath10k-wpss.patch, shim/ath10k/, src/nw_snoc.c, src/nw_wifi_snoc.c, README). Built by scripts/build-ath10k-wifi.py.
+Notices: src/nw_snoc.c follows HakiOS wifi/lx/ath10k/host.c (MIT, (c) 2025-2026 the HakiOS authors) as a recipe and credits it;
+tools/patches/ath10k-wpss.patch carries three hunks of HakiOS's icnss-bootstrap.patch (MIT) and is ISC like ath10k.
+
+diff --git a/include/nw_abi.h b/include/nw_abi.h
+index 1166847..c7d2abd 100644
+--- a/include/nw_abi.h
++++ b/include/nw_abi.h
+@@ -33,6 +33,26 @@ struct nw_board {
+   int (*msi_target)(uint32_t *lo, uint32_t *hi, uint32_t *data);   /* where the endpoint writes to raise vector 0 */
+   void *(*map_phys)(uint64_t pa, size_t n);
+   unsigned diagnostics;                              /* nonzero: also ask the firmware for its receive statistics while frames arrive */
++  /* ---- SNOC (the ath10k build, tools/sources-ath10k.txt: ath10k_snoc for a WCN399x whose WLAN firmware runs on a remote processor,
++   * such as boston's WPSS). The PCI fields above stay zero except irq_base and map_phys. The remote-processor link uses the names of
++   * UniXNU-asteroids' Ath11kWifi (qrtr_send, rproc_up, debug_mask, nw_wifi_qrtr_*). ---- */
++  uint64_t snoc_membase, snoc_membase_len;           /* the chip's register window (devicetree "membase"), mapped through map_phys */
++  uint64_t snoc_msa_pa, snoc_msa_len;                /* the firmware's memory (devicetree "memory-region"): told to the firmware, never mapped */
++  uint32_t snoc_irq_count;                           /* copy engine interrupts: irq numbers irq_base .. irq_base + count - 1 (12) */
++  uint32_t snoc_flags;                               /* NW_SNOC_*: devicetree properties and quirks of the chip's node */
++  int (*qrtr_send)(const void *packet, size_t len);  /* one QRTR packet to the remote router (any thread; 0 queued) */
++  int (*rproc_up)(unsigned wait_ms);                 /* nonzero once the remote processor runs and its router link is up */
++  int (*snoc_rail)(const char *supply, int on);      /* ath10k's vote for one of the chip's supplies ("vdd-cx-mx", ...); 0 done */
++  void (*snoc_irq_mask)(unsigned index, int masked); /* copy engine line index masked/unmasked at the interrupt controller */
++  unsigned debug_mask;                               /* ath10k_debug_mask (ATH10K_DBG_*): its debug lines at log level 7 */
++};
++/* struct nw_board.snoc_flags: the properties ath10k_snoc reads from the chip's devicetree node */
++enum {
++  NW_SNOC_MSA_FIXED_PERM = 1u << 0,    /* "qcom,msa-fixed-perm": the MSA's permissions are the secure world's; no assign_mem */
++  NW_SNOC_NO_MSA_READY_IND = 1u << 1,  /* "qcom,no-msa-ready-indicator": the board data follows MSA_READY at once */
++  NW_SNOC_SKIP_HOST_CAP = 1u << 2,     /* "qcom,snoc-host-cap-skip-quirk": no HOST_CAP request */
++  NW_SNOC_HOST_CAP_8BIT = 1u << 3,     /* "qcom,snoc-host-cap-8bit-quirk" */
++  NW_SNOC_REGDB = 1u << 4,             /* "unixnu,regdb-download": regdb.bin (bdf_type 4) before the board data, as icnss2 */
+ };
+ struct nw_wifi_stats { uint32_t stage, scans, frames, beacons, bss_seen; int last_err; };
+ /* Cumulative buffer counters; snapshots do not reset live ownership counts. */
+@@ -89,6 +109,33 @@ void nw_wifi_poll(void);                    /* worker poll, including nested fir
+ unsigned nw_wifi_wait_ms(unsigned maximum);
+ void nw_wifi_stop(void);
+ extern struct nw_wifi_stats nw_wifi_stats;
++/* ---- the ath10k build (SNOC) only ---- */
++/* One QRTR packet from the remote router (header included), on the wireless worker: the board queues what its link receives and
++ * hands it over from its poll callback. */
++void nw_wifi_qrtr_rx(const void *packet, size_t len);
++void nw_wifi_qrtr_down(void);              /* the router link went down */
++void nw_wifi_qrtr_up(void);                /* the router link is (back) up: the endpoint again, with our HELLO */
++void nw_wifi_debug_mask(unsigned mask);    /* widens ath10k_debug_mask */
++/* The remote processor's state for ath10k's restart notifier (on the worker): 0 before power-up, 1 after power-up, 2 before
++ * shutdown, 3 after shutdown (QCOM_SSR_*); crashed: the shutdown is a crash. */
++void nw_wifi_snoc_ssr(int event, int crashed);
++/* The copy engine lines the module has handlers for (bit n: irq_base + n) and the ones ath10k has enabled. */
++uint32_t nw_wifi_irq_vectors(void);
++uint32_t nw_wifi_irq_enabled(void);
++/* Where the WLAN firmware's bring-up stands, for the board's status line: a snapshot taken on the wireless worker (the board keeps it
++ * for its console). */
++enum { NW_SNOC_ST_IDLE = 0, NW_SNOC_ST_PROBED = 1, NW_SNOC_ST_WLFW = 2, NW_SNOC_ST_CAP = 3, NW_SNOC_ST_BDF = 4, NW_SNOC_ST_FW_READY = 5,
++       NW_SNOC_ST_WMI_READY = 6, NW_SNOC_ST_WIPHY = 7 };
++struct nw_snoc_status {
++  uint32_t stage;                          /* NW_SNOC_ST_*: the furthest reached */
++  int32_t last_error;                      /* the last QMI/probe error ath10k reported, 0 none */
++  uint32_t wlfw_node, wlfw_port;           /* WLFW's QRTR address (0 before it was found) */
++  uint32_t chip_id, chip_family, board_id, soc_id, fw_version;   /* the capability reply */
++  uint32_t ce_irqs, ce_enabled;            /* bit per copy engine line: handler requested, enabled by ath10k */
++  uint32_t qrtr_rx, qrtr_tx;               /* packets */
++  char fw_build_id[48];
++};
++void nw_wifi_snoc_status(struct nw_snoc_status *out);
+ /* What the dispatcher runs now: kind (1 interrupt handler, 2 timer, 3 work, 4 board poll, 0 nothing), the function as an offset from
+  * lx_now_ms, the nesting depth and the millisecond it started. A board can show it when the module stops making progress. */
+ extern volatile uint64_t nw_wifi_where[4];
+diff --git a/shim/include/lx_os.h b/shim/include/lx_os.h
+index 416ae3c..c3323d3 100644
+--- a/shim/include/lx_os.h
++++ b/shim/include/lx_os.h
+@@ -15,7 +15,8 @@ struct device_node;
+ struct attribute { const char *name; };
+ struct device_attribute { struct attribute attr; };
+ struct bus_type;
+-struct device_driver { const char *name; const struct bus_type *bus; struct module *owner; int (*probe)(struct device *); const struct dev_pm_ops *pm; };
++struct of_device_id;
++struct device_driver { const char *name; const struct bus_type *bus; struct module *owner; int (*probe)(struct device *); const struct dev_pm_ops *pm; const struct of_device_id *of_match_table; };
+ struct dev_pm_ops;
+ struct device_type { const char *name; void (*release)(struct device *); };
+ struct class { const char *name; void (*dev_release)(struct device *); };
+diff --git a/shim/include/lx_pci.h b/shim/include/lx_pci.h
+index 64fc1ef..4ac79af 100644
+--- a/shim/include/lx_pci.h
++++ b/shim/include/lx_pci.h
+@@ -81,7 +81,7 @@ void pci_unregister_driver(struct pci_driver *drv);
+ #define pm_runtime_put_sync(d) 0
+ /* platform devices are not used on this board; the type is only referred to */
+ struct platform_device { struct device dev; };
+-struct platform_driver { int (*probe)(struct platform_device *); void (*remove)(struct platform_device *); struct device_driver driver; };
++struct platform_driver { int (*probe)(struct platform_device *); void (*remove)(struct platform_device *); void (*shutdown)(struct platform_device *); struct device_driver driver; };
+ struct of_device_id { char compatible[128]; const void *data; };
+ #define MODULE_DEVICE_TABLE_LX(...)
+ struct qcom_smem_state; struct clk; struct regulator; struct rproc;
+diff --git a/shim/src/lx_rt.c b/shim/src/lx_rt.c
+index b50e0ac..35ba562 100644
+--- a/shim/src/lx_rt.c
++++ b/shim/src/lx_rt.c
+@@ -183,7 +183,16 @@ void lx_warn(const char *f, int l) { lx_log(4, "warning at %s:%d", f, l); }
+ void lx_bug(const char *f, int l) { lx_log(3, "bug at %s:%d", f, l); lx_plat->halt(); for (;;) {} }
+ void (*lx_log_tap)(int level, const char *line);
+ void lx_log(int level, const char *fmt, ...) {
+-  char b[256]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap); lx_plat->log(level, b);
++  char b[256]; va_list ap; va_start(ap, fmt);
++  if (fmt[0] == '%' && fmt[1] == 'p' && fmt[2] == 'V' && !fmt[3]) {
++    /* dev_info(dev, "%pV", &vaf), as ath10k's message functions print: the format and arguments it carries, without its newline.
++     * The layout of struct va_format (lx_pci.h), which this file is not always built with. */
++    struct lx_va_format { const char *fmt; va_list *va; };
++    const struct lx_va_format *v = va_arg(ap, const struct lx_va_format *); va_list inner; va_copy(inner, *v->va);
++    vsnprintf(b, sizeof b, v->fmt, inner); va_end(inner);
++    size_t n = strlen(b); if (n && b[n - 1] == '\n') b[n - 1] = 0;
++  } else vsnprintf(b, sizeof b, fmt, ap);
++  va_end(ap); lx_plat->log(level, b);
+   if (lx_log_tap) lx_log_tap(level, b); }
+ u32 lx_random_u32(void) { g_seed ^= g_seed << 13; g_seed ^= g_seed >> 17; g_seed ^= g_seed << 5; return g_seed; }
+ 
+diff --git a/tools/fetch-sources.py b/tools/fetch-sources.py
+index d3ee17f..c451efe 100644
+--- a/tools/fetch-sources.py
++++ b/tools/fetch-sources.py
+@@ -23,6 +23,10 @@ def resolve(name, source, check_only):
+             raise SystemExit(f"missing source: {directory}")
+         subprocess.run(["git", "clone", "--depth", "1", "--branch", source["ref"],
+                         "--filter=blob:none", "--sparse", source["url"], str(directory)], check=True)
++        if git(directory, "rev-parse", "HEAD") != source["commit"]:
++            # A branch ref (FreeBSD's releng/15.1) moves on: a fresh clone fetches the locked commit itself.
++            subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1", "origin", source["commit"]], check=True)
++            subprocess.run(["git", "-C", str(directory), "checkout", "--quiet", "--detach", source["commit"]], check=True)
+     revision = git(directory, "rev-parse", "HEAD")
+     if revision != source["commit"]:
+         raise SystemExit(f"{name}: expected {source['commit']}, found {revision}; preserve the existing checkout and select the locked source")
+@@ -37,7 +41,9 @@ def resolve(name, source, check_only):
+     if missing and check_only:
+         raise SystemExit(f"{name}: missing sparse paths: {', '.join(missing)}; run tools/fetch-sources.sh")
+     if not check_only:
+-        subprocess.run(["git", "-C", str(directory), "sparse-checkout", "add", *source["paths"]], check=True)
++        # Non-cone patterns: the locked paths are files as well as directories, which cone mode (git clone --sparse) refuses
++        # (git 2.55: "specify directories rather than patterns"), as UniXNU-asteroids' Ath11kWifi does.
++        subprocess.run(["git", "-C", str(directory), "sparse-checkout", "set", "--no-cone", *source["paths"]], check=True)
+     hashes = {path: hashlib.sha256((directory / path).read_bytes()).hexdigest()
+               for path in source["required"]}
+     return {"revision": revision, "files_sha256": hashes}
+diff --git a/README.md b/README.md
+index 6334671..8ceb4a3 100644
+--- a/README.md
++++ b/README.md
+@@ -85,6 +85,36 @@ Firmware loads through VFS from
+ `package/WifiFirmware.h` in the board repository defines the loader/packer path;
+ a local manifest pins the firmware sizes and SHA-256 hashes.
+ 
++## ath10k build (SNOC)
++
++`tools/sources-ath10k.txt` is a second manifest over the same runtime: Linux
++ath10k_snoc (v7.0.14) for a WCN399x whose WLAN firmware runs on a remote
++processor, such as the WPSS of SM7435 (boston). It leaves out ath12k, MHI and
++PCI: `src/nw_wifi_snoc.c` starts cfg80211, mac80211 and the ath10k_snoc
++platform driver, and `src/nw_snoc.c` is the platform device it probes. The
++board describes the chip in `struct nw_board` (`snoc_*`: register window, MSA,
++copy engine interrupts, devicetree properties as `NW_SNOC_*` flags) and
++carries the remote router's QRTR packets (`qrtr_send`, `nw_wifi_qrtr_rx`,
++`nw_wifi_qrtr_up`/`down`), with UniXNU-asteroids' Ath11kWifi names. The MSA
++is passed to the firmware but never mapped; interrupts keep Linux's
++`IRQF_NO_AUTOEN` and disable/enable semantics; the supplies are the board's,
++ath10k's votes are passed to `snoc_rail`.
++
++`tools/prepare-ath10k.sh` lays out `out/ath10k-src` (empty trace points, the
++`ath/` headers, `regd.c`) and applies `tools/patches/ath10k-wpss.patch`
++(recorded in `out/ath10k-patches.json`): the WPSS restart notifier, boston's
++supply names, the backported `qcom,snoc-host-cap-skip-quirk`, the capability
++request before an early FW_READY, no MSA dump, an optional `regdb.bin`
++download, and no ACPI. `shim/ath10k/lx_ath10k.h` maps the further kernel
++calls ath10k makes. The board's `build-ath10k-wifi.py` compiles the manifest
++with these flags and links it with `ld -r`; every undefined symbol must be an
++XNU export (14: the ath12k build's 13 and `strlcat`).
++
++`python3 tools/test-ath10k-qmi.py` runs these sources on the host (ASan/UBSan)
++against a simulated WLFW server: the QMI bring-up in icnss2's order without
++HOST_CAP, regdb and board data byte for byte, FW_READY, the board's refusal of
++the copy engine power-up, a firmware ready before the driver, and a restart.
++
+ ## Build and verification
+ 
+ ```sh
+diff --git a/shim/ath10k/linux/dmapool.h b/shim/ath10k/linux/dmapool.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/dmapool.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/hashtable.h b/shim/ath10k/linux/hashtable.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/hashtable.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/iommu.h b/shim/ath10k/linux/iommu.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/iommu.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/kfifo.h b/shim/ath10k/linux/kfifo.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/kfifo.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/kstrtox.h b/shim/ath10k/linux/kstrtox.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/kstrtox.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/nvmem-consumer.h b/shim/ath10k/linux/nvmem-consumer.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/nvmem-consumer.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/pm_qos.h b/shim/ath10k/linux/pm_qos.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/pm_qos.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/property.h b/shim/ath10k/linux/property.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/property.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/pwrseq/consumer.h b/shim/ath10k/linux/pwrseq/consumer.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/pwrseq/consumer.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/regulator/consumer.h b/shim/ath10k/linux/regulator/consumer.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/regulator/consumer.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/linux/soc/qcom/smem.h b/shim/ath10k/linux/soc/qcom/smem.h
+new file mode 100644
+index 0000000..023ea1f
+--- /dev/null
++++ b/shim/ath10k/linux/soc/qcom/smem.h
+@@ -0,0 +1,2 @@
++/* ath10k build: declared in lx_ath10k.h */
++#include "lx_ath10k.h"
+diff --git a/shim/ath10k/lx_ath10k.h b/shim/ath10k/lx_ath10k.h
+new file mode 100644
+index 0000000..f25a8fe
+--- /dev/null
++++ b/shim/ath10k/lx_ath10k.h
+@@ -0,0 +1,203 @@
++/* Kernel facilities the ath10k sources (SNOC bus, WCN399x whose WLAN firmware runs on a remote processor) use beyond those the ath12k
++ * sources need. Forced into every source of the ath10k build (tools/sources-ath10k.txt, -include lx_ath10k.h after lx_pci.h); the
++ * platform side (the device, its properties, interrupts, supplies, SSR, the MSA) is src/nw_snoc.c. Facts only from Linux: names and
++ * calling conventions of the interfaces ath10k calls. */
++#ifndef LX_ATH10K_H
++#define LX_ATH10K_H
++#include "lx_ath.h"
++struct ath10k; struct ath10k_base;
++
++/* ---- odds and ends ---- */
++#define __nonstring
++#ifndef ENOMEDIUM
++#define ENOMEDIUM 123
++#endif
++#ifndef ENOSR
++#define ENOSR 63
++#endif
++#ifndef ELNRNG
++#define ELNRNG 48
++#endif
++#define UUID_STRING_LEN 36
++#define KBUILD_MODNAME "ath10k"
++typedef u32 u_int32_t;
++#define BITS_PER_TYPE(t) (sizeof(t) * 8)
++#define round_up(x, y) ((((x) - 1) | ((__typeof__(x))((y) - 1))) + 1)
++#define round_down(x, y) ((x) & ~((__typeof__(x))((y) - 1)))
++#define lockdep_assert_not_held(l) ((void)0)
++#define DMA_MAPPING_ERROR (~(dma_addr_t)0)
++size_t strlcat(char *dst, const char *src, size_t size);   /* the kernel's */
++#define of_property_read_string_index(np, n, i, out) (-EINVAL)
++static inline struct sk_buff *__skb_dequeue_tail(struct sk_buff_head *q) {
++  struct sk_buff *s = q->prev; if (s == (struct sk_buff *)q) return NULL; __skb_unlink(s, q); return s; }
++static inline struct sk_buff *skb_dequeue_tail(struct sk_buff_head *q) {
++  unsigned long flags; spin_lock_irqsave(&q->lock, flags); struct sk_buff *s = __skb_dequeue_tail(q); spin_unlock_irqrestore(&q->lock, flags); return s; }
++/* printk with a KERN_* level prefix ("7..."), as ath/regd.c logs (src/nw_wifi_snoc.c) */
++void nw_printk(const char *fmt, ...) __printf(1, 2);
++#define printk(...) nw_printk(__VA_ARGS__)
++enum { DUMP_PREFIX_NONE, DUMP_PREFIX_ADDRESS, DUMP_PREFIX_OFFSET };
++int hex_dump_to_buffer(const void *buf, size_t len, int rowsize, int groupsize, char *linebuf, size_t linebuflen, bool ascii);
++struct timespec64 { s64 tv_sec; long tv_nsec; };
++static inline void ktime_get_real_ts64(struct timespec64 *t) { u64 ns = lx_boottime_ns(); t->tv_sec = (s64)(ns / 1000000000ull); t->tv_nsec = (long)(ns % 1000000000ull); }
++static inline void bitmap_clear(unsigned long *p, unsigned int start, unsigned int n) { while (n--) clear_bit((int)start++, p); }
++static inline void bitmap_set(unsigned long *p, unsigned int start, unsigned int n) { while (n--) set_bit((int)start++, p); }
++#define napi_complete(n) lx_napi_complete_done(n, 0)
++#define netif_threaded_enable(d) ((void)(d))
++#define devm_kcalloc(d, n, s, f) lx_alloc((n) * (s), 1)
++#define devm_kzalloc(d, n, f) lx_alloc(n, 1)
++#define devm_kfree(d, p) lx_free(p)
++#define dmam_alloc_coherent(d, n, h, f) lx_dma_alloc(d, n, h)
++#define device_get_mac_address(d, a) (-ENOENT)
++/* cpu latency requests: nothing to hold on this board */
++struct pm_qos_request { int unused; };
++#define cpu_latency_qos_add_request(r, v) ((void)(r))
++#define cpu_latency_qos_remove_request(r) ((void)(r))
++/* nvmem cells (calibration in efuses): none */
++struct nvmem_cell;
++#define devm_nvmem_cell_get(d, n) ((struct nvmem_cell *)ERR_PTR(-ENOENT))
++#define nvmem_cell_read(c, l) ((void *)ERR_PTR(-ENOENT))
++/* LEDs and GPIOs: none (CONFIG_ATH10K_LEDS is off; the structures are only part of struct ath10k) */
++struct gpio_led { const char *name, *default_trigger; unsigned gpio; unsigned active_low:1; };
++struct led_classdev { const char *name; unsigned brightness, max_brightness; };
++
++/* ---- hash tables (htt_rx.c keeps its receive buffers in one, keyed by DMA address) ---- */
++#define DECLARE_HASHTABLE(name, bits) struct hlist_head name[1 << (bits)]
++#define HASH_SIZE(name) (ARRAY_SIZE(name))
++static inline void INIT_HLIST_HEAD_LX(struct hlist_head *h) { h->first = NULL; }
++static inline void hlist_add_head(struct hlist_node *n, struct hlist_head *h) {
++  n->next = h->first; if (h->first) h->first->pprev = &n->next; h->first = n; n->pprev = &h->first; }
++static inline void hlist_del(struct hlist_node *n) {
++  if (!n->pprev) return; *n->pprev = n->next; if (n->next) n->next->pprev = n->pprev; n->next = NULL; n->pprev = NULL; }
++static inline u32 lx_hash64(u64 key, unsigned bits) { return (u32)((key * 0x61c8864680b583ebull) >> (64 - bits)); }
++#define lx_hash_bits(name) ((unsigned)__builtin_ctzl(HASH_SIZE(name)))
++#define hash_init(name) do { for (size_t _i = 0; _i < HASH_SIZE(name); _i++) (name)[_i].first = NULL; } while (0)
++#define hash_add(name, node, key) hlist_add_head(node, &(name)[lx_hash64((u64)(key), lx_hash_bits(name))])
++#define hash_del(node) hlist_del(node)
++#define lx_hlist_entry_safe(p, t, m) ({ __typeof__(p) _p = (p); _p ? container_of(_p, t, m) : (t *)0; })
++#define hash_for_each_possible(name, obj, member, key) \
++  for (obj = lx_hlist_entry_safe((name)[lx_hash64((u64)(key), lx_hash_bits(name))].first, __typeof__(*(obj)), member); obj; \
++       obj = lx_hlist_entry_safe((obj)->member.next, __typeof__(*(obj)), member))
++#define hash_for_each_safe(name, bkt, tmp, obj, member) \
++  for ((bkt) = 0; (bkt) < (int)HASH_SIZE(name); (bkt)++) \
++    for (obj = lx_hlist_entry_safe((name)[bkt].first, __typeof__(*(obj)), member); \
++         obj && ((tmp) = (obj)->member.next, 1); obj = lx_hlist_entry_safe(tmp, __typeof__(*(obj)), member))
++
++/* ---- kfifo of fixed-size records (htt_tx.c's transmit-done FIFO; one producer, one consumer, both on the wireless worker) ---- */
++struct lx_kfifo { unsigned in, out, mask, esize; void *data; };
++#define DECLARE_KFIFO_PTR(name, type) union { struct lx_kfifo kf; type *rec; } name
++static inline int lx_kfifo_alloc(struct lx_kfifo *f, unsigned n, unsigned esize) {
++  unsigned size = 1; while (size < n) size <<= 1;
++  f->data = lx_alloc((size_t)size * esize, 1); if (!f->data) return -ENOMEM;
++  f->in = f->out = 0; f->mask = size - 1; f->esize = esize; return 0; }
++static inline void lx_kfifo_free(struct lx_kfifo *f) { lx_free(f->data); f->data = NULL; f->in = f->out = f->mask = 0; }
++static inline bool lx_kfifo_put(struct lx_kfifo *f, const void *rec) {
++  if (!f->data || f->in - f->out > f->mask) return false;
++  memcpy((u8 *)f->data + (size_t)(f->in & f->mask) * f->esize, rec, f->esize); __atomic_add_fetch(&f->in, 1, __ATOMIC_RELEASE); return true; }
++static inline bool lx_kfifo_get(struct lx_kfifo *f, void *rec) {
++  if (!f->data || __atomic_load_n(&f->in, __ATOMIC_ACQUIRE) == f->out) return false;
++  memcpy(rec, (u8 *)f->data + (size_t)(f->out & f->mask) * f->esize, f->esize); f->out++; return true; }
++#define kfifo_alloc(fifo, n, gfp) lx_kfifo_alloc(&(fifo)->kf, n, sizeof(*(fifo)->rec))
++#define kfifo_free(fifo) lx_kfifo_free(&(fifo)->kf)
++#define kfifo_put(fifo, val) ({ __typeof__(*(fifo)->rec) _v = (val); lx_kfifo_put(&(fifo)->kf, &_v); })
++#define kfifo_get(fifo, val) lx_kfifo_get(&(fifo)->kf, val)
++#define kfifo_is_empty(fifo) (__atomic_load_n(&(fifo)->kf.in, __ATOMIC_ACQUIRE) == (fifo)->kf.out)
++#define kfifo_len(fifo) ((fifo)->kf.in - (fifo)->kf.out)
++
++/* ---- the SNOC platform device (src/nw_snoc.c over the board's struct nw_board) ---- */
++#define IORESOURCE_MEM 0x200
++#define resource_size(r) ((r)->end - (r)->start + 1)
++struct resource *nw_snoc_resource(const char *name);
++#define platform_get_resource_byname(p, t, n) ((t) == IORESOURCE_MEM ? nw_snoc_resource(n) : (struct resource *)0)
++int nw_snoc_irq(unsigned int index);
++#define platform_get_irq(p, i) nw_snoc_irq(i)
++#define platform_get_drvdata(p) dev_get_drvdata(&(p)->dev)
++#define platform_set_drvdata(p, d) dev_set_drvdata(&(p)->dev, d)
++const void *nw_snoc_match_data(void);
++#define device_get_match_data(d) nw_snoc_match_data()
++#define to_platform_device(d) container_of(d, struct platform_device, dev)
++int nw_snoc_driver_register(struct platform_driver *drv);
++void nw_snoc_driver_unregister(struct platform_driver *drv);
++#define module_platform_driver(drv) \
++  int lx_register_##drv(void) { return nw_snoc_driver_register(&drv); } \
++  void lx_unregister_##drv(void) { nw_snoc_driver_unregister(&drv); }
++/* the chip's register window: the board maps it (nw_board.map_phys) */
++#define devm_ioremap(d, pa, n) lx_ioremap(pa, n)
++/* devicetree properties of the qcom,wcn3990-wifi node, answered from the board's description (nw_board.snoc_*) */
++bool nw_snoc_of_bool(const char *name);
++int nw_snoc_of_string(const char *name, const char **out);
++#undef of_property_read_bool
++#define of_property_read_bool(np, n) nw_snoc_of_bool(n)
++#undef of_property_read_string
++#define of_property_read_string(np, n, out) nw_snoc_of_string(n, out)
++#define of_property_read_u8_array(np, n, out, len) (-EINVAL)
++#define of_property_read_u8(np, n, out) (-EINVAL)
++/* "memory-region": the MSA (the firmware's own memory; TrustZone/XPU protected once the firmware runs) */
++int nw_snoc_msa_region(struct resource *r);
++#define of_reserved_mem_region_to_resource(np, i, r) ((i) ? -EINVAL : nw_snoc_msa_region(r))
++#define MEMREMAP_WT 1
++void *nw_snoc_memremap(phys_addr_t pa, size_t n);   /* never a mapping: the CPU must not touch the MSA */
++#define devm_memremap(d, pa, n, f) nw_snoc_memremap(pa, n)
++
++/* ---- interrupts: the twelve CE lines, irq numbers irq_base..irq_base+11 (the board maps them to its GIC SPIs). Linux semantics
++ * for IRQF_NO_AUTOEN and disable/enable, which the shared runtime only keeps for the bus controller's lines: a line ath10k has not
++ * enabled never runs its handler, polled or not, so no CE register is touched before the firmware brought the copy engines up. ---- */
++#define IRQF_NO_AUTOEN 0x00080000
++int nw_snoc_request_irq(unsigned int irq, irq_handler_t h, unsigned long flags, const char *name, void *arg);
++void nw_snoc_free_irq(unsigned int irq, void *arg);
++void nw_snoc_enable_irq(unsigned int irq);
++void nw_snoc_disable_irq(unsigned int irq);
++#undef request_irq
++#define request_irq(i, h, f, n, d) nw_snoc_request_irq(i, h, f, n, d)
++#undef free_irq
++#define free_irq(i, d) nw_snoc_free_irq(i, d)
++#undef enable_irq
++#define enable_irq(i) nw_snoc_enable_irq(i)
++#undef disable_irq
++#define disable_irq(i) nw_snoc_disable_irq(i)
++#undef disable_irq_nosync
++#define disable_irq_nosync(i) nw_snoc_disable_irq(i)
++
++/* ---- supplies and clocks: the chip's five RPMh rails belong to the board (nw_board.snoc_rails); ath10k's votes are passed on ---- */
++struct regulator_bulk_data { const char *supply; struct regulator *consumer; int ret; };
++struct clk_bulk_data { const char *id; struct clk *clk; };
++int nw_snoc_regulator_get(int count, struct regulator_bulk_data *rails);
++int nw_snoc_regulator_enable(int count, struct regulator_bulk_data *rails);
++int nw_snoc_regulator_disable(int count, struct regulator_bulk_data *rails);
++#define devm_regulator_bulk_get(d, n, r) nw_snoc_regulator_get(n, r)
++#define regulator_bulk_enable(n, r) nw_snoc_regulator_enable(n, r)
++#define regulator_bulk_disable(n, r) nw_snoc_regulator_disable(n, r)
++#define devm_clk_bulk_get_optional(d, n, c) ((void)(c), 0)   /* both optional; absent (cxo is always on, qdss is debug) */
++#define clk_bulk_prepare_enable(n, c) ((void)(c), 0)
++#define clk_bulk_disable_unprepare(n, c) ((void)(c))
++/* no power sequencer: -EPROBE_DEFER is what ath10k takes for "not used, supplies are listed directly" */
++struct pwrseq_desc;
++#define devm_pwrseq_get(d, n) ((struct pwrseq_desc *)ERR_PTR(-EPROBE_DEFER))
++#define pwrseq_power_on(p) ((void)(p), 0)
++#define pwrseq_power_off(p) ((void)(p), 0)
++
++/* ---- the remote processor's restart notifications (qcom_rproc.h): the board reports the WPSS's state through nw_wifi_snoc_ssr ---- */
++enum qcom_ssr_notify_type { QCOM_SSR_BEFORE_POWERUP, QCOM_SSR_AFTER_POWERUP, QCOM_SSR_BEFORE_SHUTDOWN, QCOM_SSR_AFTER_SHUTDOWN };
++struct qcom_ssr_notify_data { const char *name; bool crashed; };
++void *nw_snoc_ssr_register(const char *name, struct notifier_block *nb);
++int nw_snoc_ssr_unregister(void *cookie, struct notifier_block *nb);
++#define qcom_register_ssr_notifier(n, nb) nw_snoc_ssr_register(n, nb)
++#define qcom_unregister_ssr_notifier(c, nb) nw_snoc_ssr_unregister(c, nb)
++
++/* ---- secure world and SMEM: the MSA's permissions are fixed (qcom,msa-fixed-perm), so assign_mem is never called; the WLAN
++ * firmware version table in SMEM is not kept ---- */
++struct qcom_scm_vmperm { int vmid; int perm; };
++#define QCOM_SCM_VMID_HLOS 0x3
++#define QCOM_SCM_VMID_MSS_MSA 0xf
++#define QCOM_SCM_VMID_WLAN 0x18
++#define QCOM_SCM_VMID_WLAN_CE 0x19
++#define QCOM_SCM_PERM_RW 0x6
++int nw_snoc_scm_assign_mem(phys_addr_t addr, size_t size, u64 *src, const struct qcom_scm_vmperm *dst, unsigned int count);
++#define qcom_scm_assign_mem(a, n, s, d, c) nw_snoc_scm_assign_mem(a, n, s, d, c)
++#define QCOM_SMEM_HOST_ANY -1
++#define qcom_smem_get(h, i, n) ((void *)ERR_PTR(-ENOENT))
++
++/* ---- IOMMU: only reached with a "wifi-firmware" child node (the firmware's memory mapped by the host), which these boards lack ---- */
++struct iommu_domain { int unused; };
++#define IOMMU_READ 1
++#define IOMMU_WRITE 2
++#endif
+diff --git a/src/nw_snoc.c b/src/nw_snoc.c
+new file mode 100644
+index 0000000..b8684ea
+--- /dev/null
++++ b/src/nw_snoc.c
+@@ -0,0 +1,195 @@
++/* The SNOC platform device ath10k_snoc probes, on a board without a Linux device model: a WCN399x whose WLAN firmware runs on a remote
++ * processor (boston: the WPSS of SM7435, WLAN.HL.3.4.3), described by the board's struct nw_board (snoc_* fields). This file gives
++ * ath10k what Linux's devicetree, platform bus, regulator, interrupt, remoteproc and SCM layers give it:
++ *   - the device and its match data (WCN3990 hw 1.0, a 35-bit DMA mask, as ath10k's own drv_priv);
++ *   - the properties ath10k reads (qcom,msa-fixed-perm, qcom,no-msa-ready-indicator, qcom,snoc-host-cap-skip-quirk, ...);
++ *   - "membase" (mapped by the board), "memory-region" (the MSA: told to the firmware, never mapped: the CPU must not touch it);
++ *   - the twelve copy engine interrupts as irq numbers irq_base..irq_base+11 (the board maps them to its GIC SPIs, level-high),
++ *     with Linux's IRQF_NO_AUTOEN and disable/enable semantics;
++ *   - the five supplies as votes passed to the board (nw_board.snoc_rail), no clocks, no power sequencer;
++ *   - the restart notifier for "wpss", driven by the board (nw_wifi_snoc_ssr);
++ *   - the QRTR endpoint to the remote router, over the board's link (nw_board.qrtr_send / nw_wifi_qrtr_rx).
++ * Written for UniXNU from the interfaces ath10k calls (Linux v7.0.14 drivers/net/wireless/ath/ath10k/snoc.c, qmi.c: facts only); the
++ * recipe (a single platform device, irq stubs that only run enabled lines, the MSA left to the secure world) follows HakiOS's SM8150
++ * wifi/lx/ath10k/host.c (HeliumStudio-Dev/hackios-xnu-kernel, MIT, Copyright (c) 2025-2026 the HakiOS authors) and the remote-processor
++ * link follows UniXNU-asteroids' src/nw_ahb.c (Ath11kWifi). */
++#include "lx_pci.h"
++#include "lx_plat.h"
++#include "nw_board.h"
++#include "nw_qrtr.h"
++#include "core.h"
++#include "snoc.h"
++#include "qmi.h"
++
++const struct nw_board *nw_board;
++struct atomic_notifier_head lx_panic_list;
++
++/* ---- the device ---- */
++static struct platform_device g_pdev;
++static struct device_node g_node;
++static struct platform_driver *g_drv;
++/* ath10k's own WCN3990 match data (snoc.c drv_priv): the MSA size there is only used without a memory-region */
++static const struct ath10k_snoc_drv_priv g_match = { .hw_rev = ATH10K_HW_WCN3990, .dma_mask = DMA_BIT_MASK(35), .msa_size = 0x100000 };
++const void *nw_snoc_match_data(void) { return &g_match; }
++
++int nw_snoc_driver_register(struct platform_driver *drv) {
++  if (g_drv) return -EBUSY;
++  if (!nw_board || !nw_board->snoc_membase || !nw_board->snoc_irq_count || !nw_board->snoc_msa_len) {
++    lx_log(3, "wifi: snoc: the board describes no SNOC device (membase, interrupts, MSA)"); return -ENODEV; }
++  memset(&g_pdev, 0, sizeof g_pdev);
++  device_initialize(&g_pdev.dev);
++  g_pdev.dev.of_node = &g_node; g_pdev.dev.dma_mask = 0xffffffffull;
++  dev_set_name(&g_pdev.dev, "%llx.wifi", (unsigned long long)nw_board->snoc_membase);
++  g_drv = drv;
++  lx_log(6, "wifi: snoc: probing ath10k_snoc (membase %#llx+%#llx, MSA %#llx+%#llx, %u CE lines from irq %d, flags %#x)",
++         (unsigned long long)nw_board->snoc_membase, (unsigned long long)nw_board->snoc_membase_len,
++         (unsigned long long)nw_board->snoc_msa_pa, (unsigned long long)nw_board->snoc_msa_len, nw_board->snoc_irq_count,
++         nw_board->irq_base, nw_board->snoc_flags);
++  int r = drv->probe(&g_pdev);
++  if (r) { g_drv = NULL; lx_log(3, "wifi: snoc: ath10k_snoc probe failed: %d", r); }
++  return r; }
++void nw_snoc_driver_unregister(struct platform_driver *drv) {
++  if (g_drv != drv) return;
++  if (drv->remove) drv->remove(&g_pdev);
++  g_drv = NULL; }
++/* The ath10k instance, once probed (NULL before) */
++struct ath10k *nw_snoc_ar(void) { return g_drv ? platform_get_drvdata(&g_pdev) : NULL; }
++
++/* ---- devicetree ---- */
++static const struct { const char *name; uint32_t flag; } g_props[] = {
++  { "qcom,msa-fixed-perm", NW_SNOC_MSA_FIXED_PERM },
++  { "qcom,no-msa-ready-indicator", NW_SNOC_NO_MSA_READY_IND },
++  { "qcom,snoc-host-cap-skip-quirk", NW_SNOC_SKIP_HOST_CAP },
++  { "qcom,snoc-host-cap-8bit-quirk", NW_SNOC_HOST_CAP_8BIT },
++  { "unixnu,regdb-download", NW_SNOC_REGDB },
++};
++bool nw_snoc_of_bool(const char *name) {
++  for (size_t i = 0; i < ARRAY_SIZE(g_props); i++)
++    if (!strcmp(name, g_props[i].name)) return nw_board && (nw_board->snoc_flags & g_props[i].flag);
++  return false; }
++int nw_snoc_of_string(const char *name, const char **out) { (void)name; (void)out; return -EINVAL; }   /* no "firmware-name" */
++
++static struct resource g_membase;
++struct resource *nw_snoc_resource(const char *name) {
++  if (!nw_board || strcmp(name, "membase")) return NULL;
++  g_membase.start = nw_board->snoc_membase; g_membase.end = nw_board->snoc_membase + nw_board->snoc_membase_len - 1;
++  return &g_membase; }
++/* Register windows (membase; the shared runtime's ioremap) come from the board. */
++void *lx_ioremap(phys_addr_t pa, size_t n) { return nw_board && nw_board->map_phys ? nw_board->map_phys(pa, n) : NULL; }
++
++/* The MSA: the firmware's memory. ath10k takes its address and size from here and tells them to the firmware (MSA_INFO); after
++ * MSA_READY the secure world's XPU guards it, and a CPU access is a security violation. So it is never mapped: the "mapping" is an
++ * address that faults if anything ever dereferences it (the only reader, ath10k_msa_dump_memory, returns early in this module). */
++int nw_snoc_msa_region(struct resource *r) {
++  if (!nw_board || !nw_board->snoc_msa_len) return -ENOENT;
++  r->start = nw_board->snoc_msa_pa; r->end = nw_board->snoc_msa_pa + nw_board->snoc_msa_len - 1; return 0; }
++void *nw_snoc_memremap(phys_addr_t pa, size_t n) {
++  lx_log(6, "wifi: snoc: MSA %#llx+%#zx is the firmware's: not mapped", (unsigned long long)pa, n);
++  return (void *)(uintptr_t)(0xdead000000000000ull | (pa & 0xffffffffffull)); }
++
++/* The MSA's permissions are fixed by the secure world on these boards (qcom,msa-fixed-perm): assigning them is never asked for. */
++int nw_snoc_scm_assign_mem(phys_addr_t addr, size_t size, u64 *src, const struct qcom_scm_vmperm *dst, unsigned int count) {
++  (void)src; (void)dst;
++  lx_log(3, "wifi: snoc: SCM assign_mem %#llx+%#zx (%u permissions) refused: the board leaves the MSA to the secure world",
++         (unsigned long long)addr, size, count);
++  return -EOPNOTSUPP; }
++
++/* ---- interrupts ---- */
++#define NW_SNOC_IRQS 16
++static struct { irq_handler_t handler; void *arg; bool requested, enabled; unsigned count; } g_irq[NW_SNOC_IRQS];
++int nw_snoc_irq(unsigned int index) {
++  if (!nw_board || index >= nw_board->snoc_irq_count || index >= NW_SNOC_IRQS) return -ENXIO;
++  return nw_board->irq_base + (int)index; }
++static int irq_index(unsigned int irq) {
++  int i = nw_board ? (int)irq - nw_board->irq_base : -1;
++  return i >= 0 && i < NW_SNOC_IRQS && nw_board && (unsigned)i < nw_board->snoc_irq_count ? i : -1; }
++static void irq_mask(int i, int masked) { if (nw_board && nw_board->snoc_irq_mask) nw_board->snoc_irq_mask((unsigned)i, masked); }
++/* Runs from the dispatcher once the board raised the line (nw_wifi_irq_pending) or, while polling, every millisecond. A line the
++ * board masked when it fired (level-high) is unmasked after ath10k's handler has quietened its copy engine. */
++static irqreturn_t irq_trampoline(int irq, void *id) {
++  int i = (int)(uintptr_t)id;
++  if (!g_irq[i].enabled || !g_irq[i].handler) return IRQ_NONE;
++  g_irq[i].count++;
++  irqreturn_t r = g_irq[i].handler(irq, g_irq[i].arg);
++  if (g_irq[i].enabled) irq_mask(i, 0);
++  return r; }
++int nw_snoc_request_irq(unsigned int irq, irq_handler_t h, unsigned long flags, const char *name, void *arg) {
++  int i = irq_index(irq);
++  if (i < 0 || !h) return -EINVAL;
++  if (g_irq[i].requested) return -EBUSY;
++  int r = lx_request_irq(irq, irq_trampoline, NULL, 0, name, (void *)(uintptr_t)i);
++  if (r) return r;
++  g_irq[i].handler = h; g_irq[i].arg = arg; g_irq[i].requested = true; g_irq[i].count = 0;
++  g_irq[i].enabled = !(flags & IRQF_NO_AUTOEN);
++  irq_mask(i, !g_irq[i].enabled);
++  return 0; }
++void nw_snoc_free_irq(unsigned int irq, void *arg) {
++  int i = irq_index(irq);
++  if (i < 0 || !g_irq[i].requested || g_irq[i].arg != arg) return;
++  irq_mask(i, 1);
++  lx_free_irq(irq, (void *)(uintptr_t)i);
++  memset(&g_irq[i], 0, sizeof g_irq[i]); }
++void nw_snoc_enable_irq(unsigned int irq) {
++  int i = irq_index(irq);
++  if (i < 0 || !g_irq[i].requested) return;
++  g_irq[i].enabled = true; irq_mask(i, 0); }
++void nw_snoc_disable_irq(unsigned int irq) {
++  int i = irq_index(irq);
++  if (i < 0 || !g_irq[i].requested) return;
++  g_irq[i].enabled = false; irq_mask(i, 1); }
++uint32_t nw_wifi_irq_vectors(void) { uint32_t v = 0; for (int i = 0; i < NW_SNOC_IRQS; i++) if (g_irq[i].requested) v |= 1u << i; return v; }
++uint32_t nw_wifi_irq_enabled(void) { uint32_t v = 0; for (int i = 0; i < NW_SNOC_IRQS; i++) if (g_irq[i].enabled) v |= 1u << i; return v; }
++
++/* ---- supplies: ath10k's votes go to the board, which keeps its own vote for as long as the WLAN firmware runs (icnss2 holds the
++ * rails from MSA_READY on; ath10k drops them at every power-down, e.g. when the interface goes down) ---- */
++static const char *g_rail[8]; static int g_rails;
++int nw_snoc_regulator_get(int count, struct regulator_bulk_data *rails) {
++  if (count < 0 || count > (int)ARRAY_SIZE(g_rail)) return -EINVAL;
++  for (int i = 0; i < count; i++) { g_rail[i] = rails[i].supply; rails[i].consumer = (struct regulator *)&g_rail[i]; }
++  g_rails = count; return 0; }
++int nw_snoc_regulator_enable(int count, struct regulator_bulk_data *rails) {
++  if (!nw_board || !nw_board->snoc_rail) return 0;
++  for (int i = 0; i < count; i++) {
++    int r = nw_board->snoc_rail(rails[i].supply, 1);
++    if (r) { lx_log(3, "wifi: snoc: supply %s: %d", rails[i].supply, r); while (i--) nw_board->snoc_rail(rails[i].supply, 0); return r; }
++  }
++  return 0; }
++int nw_snoc_regulator_disable(int count, struct regulator_bulk_data *rails) {
++  int first = 0;
++  if (!nw_board || !nw_board->snoc_rail) return 0;
++  for (int i = count - 1; i >= 0; i--) { int r = nw_board->snoc_rail(rails[i].supply, 0); if (r && !first) first = r; }
++  return first; }
++
++/* ---- the remote processor's restart notifier ("wpss") ---- */
++static struct notifier_block *g_ssr;
++void *nw_snoc_ssr_register(const char *name, struct notifier_block *nb) {
++  if (!nb) return ERR_PTR(-EINVAL);
++  if (strcmp(name, "wpss")) lx_log(4, "wifi: snoc: restart notifier for \"%s\" (this board's WLAN firmware runs on the WPSS)", name);
++  g_ssr = nb; return nb; }
++int nw_snoc_ssr_unregister(void *cookie, struct notifier_block *nb) {
++  if (cookie != nb || g_ssr != nb) return -EINVAL;
++  g_ssr = NULL; return 0; }
++void nw_wifi_snoc_ssr(int event, int crashed) {
++  struct qcom_ssr_notify_data data = { "wpss", crashed != 0 };
++  if (event < QCOM_SSR_BEFORE_POWERUP || event > QCOM_SSR_AFTER_SHUTDOWN) return;
++  lx_log(6, "wifi: snoc: WPSS restart notification %d%s", event, crashed ? " (crashed)" : "");
++  if (g_ssr && g_ssr->notifier_call) g_ssr->notifier_call(g_ssr, (unsigned long)event, &data); }
++
++/* ---- the QRTR endpoint: packets to the remote router through the board's link ---- */
++static unsigned g_qrtr_rx, g_qrtr_tx;
++static int g_endpoint;
++static int qrtr_xmit(void *ctx, const void *pkt, size_t len) {
++  (void)ctx;
++  if (!nw_board || !nw_board->qrtr_send) return -ENETDOWN;
++  int r = nw_board->qrtr_send(pkt, len);
++  if (!r) g_qrtr_tx++;
++  return r; }
++/* Our HELLO goes out when the link is there: at the start when the board already has it, else when the board says so. */
++void nw_snoc_qrtr_start(void) { if (!g_endpoint) { g_endpoint = 1; nw_qrtr_set_endpoint(qrtr_xmit, NULL); lx_log(6, "wifi: snoc: QRTR endpoint up (HELLO sent)"); } }
++void nw_wifi_qrtr_rx(const void *packet, size_t len) { g_qrtr_rx++; nw_qrtr_rx(packet, len); }
++void nw_wifi_qrtr_down(void) { if (g_endpoint) { g_endpoint = 0; nw_qrtr_endpoint_down(); lx_log(4, "wifi: snoc: QRTR link down"); } }
++void nw_wifi_qrtr_up(void) { nw_snoc_qrtr_start(); }
++void nw_snoc_counters(uint32_t *rx, uint32_t *tx) { *rx = g_qrtr_rx; *tx = g_qrtr_tx; }
++void nw_snoc_reset(void) {
++  g_endpoint = 0; g_qrtr_rx = g_qrtr_tx = 0; g_ssr = NULL; g_rails = 0;
++  memset(g_irq, 0, sizeof g_irq); }
+diff --git a/src/nw_wifi_snoc.c b/src/nw_wifi_snoc.c
+new file mode 100644
+index 0000000..757e87d
+--- /dev/null
++++ b/src/nw_wifi_snoc.c
+@@ -0,0 +1,145 @@
++/* Start the original cfg80211/mac80211 stack and the board's ath10k SNOC transport (the ath10k build, tools/sources-ath10k.txt; the
++ * ath12k build's counterpart is src/nw_wifi.c). The station interface, the native control endpoint and the buffers are the shared
++ * runtime's; this file only differs in the driver it starts, the SNOC device (src/nw_snoc.c) and what it reports to the board. */
++#include "lx_pci.h"
++#include "lx_plat.h"
++#include <net/mac80211.h>
++#include "core.h"
++#include "debug.h"
++#include "snoc.h"
++#include "qmi.h"
++#include "nw_qrtr.h"
++#include "nw_mainline.h"
++#include "nw_wifi.h"
++#include "nw_board.h"
++#include "nw_events.h"
++#include "nw_control_endpoint.h"
++
++int lx_register_ath10k_snoc_driver(void);
++void lx_unregister_ath10k_snoc_driver(void);
++int lx_init_cfg80211_init(void);
++int lx_init_ieee80211_init(void);
++void lx_exit_cfg80211_exit(void);
++void lx_exit_ieee80211_exit(void);
++struct ath10k *nw_snoc_ar(void);
++void nw_snoc_qrtr_start(void);
++void nw_snoc_counters(uint32_t *rx, uint32_t *tx);
++void nw_snoc_reset(void);
++
++struct nw_wifi_stats nw_wifi_stats;
++static struct ieee80211_hw *g_hw;
++static bool cfg_started, mac_started, drv_started;
++void nw_wifi_hw_ready(struct ieee80211_hw *hw) { g_hw = hw; }
++
++/* printk with the shim's KERN_* prefix ("7" for KERN_DEBUG), as ath/regd.c logs */
++void nw_printk(const char *fmt, ...) {
++  int level = 6; char b[256]; va_list ap;
++  if (fmt[0] >= '0' && fmt[0] <= '7') { level = fmt[0] - '0'; fmt++; }
++  va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
++  size_t n = strlen(b); if (n && b[n - 1] == '\n') b[n - 1] = 0;
++  lx_plat->log(level, b); if (lx_log_tap) lx_log_tap(level, b); }
++/* ath10k_dbg_dump's line format: bytes as hex, then (ascii) the printable ones */
++int hex_dump_to_buffer(const void *buf, size_t len, int rowsize, int groupsize, char *line, size_t size, bool ascii) {
++  (void)groupsize; const u8 *p = buf; size_t at = 0;
++  if (!size) return 0;
++  line[0] = 0;
++  if (rowsize <= 0) rowsize = 16;
++  if (len > (size_t)rowsize) len = (size_t)rowsize;
++  for (size_t i = 0; i < len && at + 4 < size; i++) at += (size_t)snprintf(line + at, size - at, "%02x ", p[i]);
++  if (ascii && at + 2 < size) {
++    line[at++] = ' ';
++    for (size_t i = 0; i < len && at + 1 < size; i++) line[at++] = isprint(p[i]) ? (char)p[i] : '.';
++    line[at] = 0;
++  }
++  return (int)at; }
++
++/* ---- where the WLAN firmware's bring-up stands ---- */
++static struct { uint32_t stage; int32_t error; bool bdf, wmi_ready; } g_snoc;
++static void reach(uint32_t stage) { if (g_snoc.stage < stage) { g_snoc.stage = stage; lx_log(6, "wifi: snoc: stage %u", stage); } }
++static int has_text(const char *s, const char *w) {
++  for (; *s; s++) { const char *a = s, *b = w; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
++  return 0; }
++/* ath10k's own lines tell the steps that leave no state behind: the board data sent (QMI debug), WMI ready (the boot info line). */
++static void log_tap(int level, const char *line) {
++  if (has_text(line, "qmi bdf download request completed") || has_text(line, "qmi cal report request completed")) g_snoc.bdf = true;
++  if (has_text(line, "htt-ver ") || has_text(line, "wmi event ready")) g_snoc.wmi_ready = true;
++  if (level <= 3 && (has_text(line, "qmi") || has_text(line, "snoc") || has_text(line, "wlan") || has_text(line, "firmware"))) {
++    const char *c = NULL; long v = 0;
++    for (const char *q = line; *q; q++) if (*q == ':') c = q;
++    if (c) { c++; while (*c == ' ') c++; bool neg = *c == '-'; if (neg) c++; while (*c >= '0' && *c <= '9') v = v * 10 + (*c++ - '0'); if (neg) v = -v; }
++    g_snoc.error = v ? (int32_t)v : -1;
++  }
++}
++void nw_wifi_snoc_status(struct nw_snoc_status *out) {
++  memset(out, 0, sizeof *out);
++  struct ath10k *ar = drv_started ? nw_snoc_ar() : NULL;
++  nw_snoc_counters(&out->qrtr_rx, &out->qrtr_tx);
++  out->ce_irqs = nw_wifi_irq_vectors(); out->ce_enabled = nw_wifi_irq_enabled();
++  out->last_error = g_snoc.error;
++  if (!ar) { out->stage = g_snoc.stage; return; }
++  struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++  struct ath10k_qmi *qmi = ar_snoc->qmi;
++  reach(NW_SNOC_ST_PROBED);
++  if (qmi && qmi->sq.sq_node) { reach(NW_SNOC_ST_WLFW); out->wlfw_node = qmi->sq.sq_node; out->wlfw_port = qmi->sq.sq_port; }
++  if (qmi && (qmi->chip_info.chip_id || qmi->fw_version)) {
++    reach(NW_SNOC_ST_CAP);
++    out->chip_id = qmi->chip_info.chip_id; out->chip_family = qmi->chip_info.chip_family; out->board_id = qmi->board_info.board_id;
++    out->soc_id = qmi->soc_info.soc_id; out->fw_version = qmi->fw_version;
++    strscpy(out->fw_build_id, qmi->fw_build_id, sizeof out->fw_build_id);
++  }
++  if (g_snoc.bdf) reach(NW_SNOC_ST_BDF);
++  if (test_bit(ATH10K_SNOC_FLAG_REGISTERED, &ar_snoc->flags)) reach(NW_SNOC_ST_FW_READY);
++  if (g_snoc.wmi_ready) reach(NW_SNOC_ST_WMI_READY);
++  if (test_bit(ATH10K_FLAG_CORE_REGISTERED, &ar->dev_flags)) reach(NW_SNOC_ST_WIPHY);
++  out->stage = g_snoc.stage; }
++
++/* ---- what the board's network code reads (ath12k's diagnostics have no ath10k counterpart here) ---- */
++void nw_wifi_tx_reasons(char *b, int n) { if (n > 0) b[0] = 0; }
++void nw_wifi_link_state(char *text, int size) {
++  struct nw_wifi_status state; nw_wifi_status_get(&state);
++  if (size > 0) text[0] = 0;
++  if (!g_hw || state.state != NW_STA_UP) return;
++  snprintf(text, (size_t)size, "freq %u rssi %d", state.freq_mhz, state.signal_dbm); }
++void nw_wifi_debug_mask(unsigned mask) { ath10k_debug_mask |= mask; }
++
++void nw_wifi_irq_mode(int delivered) { lx_irq_polling(!delivered); }
++void nw_wifi_poll(void) { nw_mainline_poll(); nw_wifi_control_poll(); }
++void nw_wifi_irq_pending(uint32_t vectors) {
++  if (!nw_board) return;
++  while (vectors) { unsigned bit = (unsigned)__builtin_ctz(vectors); vectors &= vectors - 1; lx_irq_raise((unsigned)nw_board->irq_base + bit); } }
++unsigned nw_wifi_wait_ms(unsigned maximum) { return nw_mainline_pending() || nw_wifi_control_pending() ? 0 : lx_next_wait_ms(maximum); }
++void nw_wifi_set_platform(const struct lx_platform *p) { lx_plat = p; }
++
++int nw_wifi_start(const struct lx_platform *p, const struct nw_board *b) {
++  lx_plat = p; nw_board = b; ath10k_debug_mask = b->debug_mask;
++  memset(&g_snoc, 0, sizeof g_snoc); nw_snoc_reset();
++  nw_wifi_buffer_pool_configure(1024 * 1024);
++  lx_root_init(); lx_log_tap = log_tap; nw_qrtr_init();
++  int r = nw_mainline_init(); if (r) goto fail;
++  r = lx_init_cfg80211_init(); if (r) goto fail;
++  cfg_started = true;
++  r = lx_init_ieee80211_init(); if (r) goto fail;
++  mac_started = true;
++  nw_wifi_stats.stage = 1;
++  /* The probe adds the lookup for WLFW (0x45); the bring-up then runs on the QMI events (ath10k qmi.c) as the remote answers. */
++  r = lx_register_ath10k_snoc_driver(); if (r) goto fail;
++  drv_started = true; nw_wifi_stats.stage = 2; reach(NW_SNOC_ST_PROBED);
++  if (b->rproc_up && b->rproc_up(0)) nw_snoc_qrtr_start();
++  return 0;
++fail:
++  nw_wifi_stats.last_err = r; g_snoc.error = r; nw_wifi_stop(); lx_log(3, "wifi: driver start failed: %d", r); return r;
++}
++/* Nonzero while frames move or work is due: the board then calls again at once instead of sleeping. */
++int nw_wifi_step(void) {
++  static unsigned last_frames;
++  nw_wifi_control_poll(); lx_pump(); nw_mainline_run();
++  const unsigned f = nw_wifi_stats.frames; const int moved = f != last_frames; last_frames = f;
++  return moved || nw_mainline_pending() || nw_wifi_control_pending() || lx_next_wait_ms(1000) == 0; }
++void nw_wifi_stop(void) {
++  nw_mainline_shutdown(); nw_wifi_control_shutdown();
++  if (drv_started) { lx_unregister_ath10k_snoc_driver(); drv_started = false; }
++  nw_wifi_qrtr_down();
++  if (mac_started) { lx_exit_ieee80211_exit(); mac_started = false; }
++  if (cfg_started) { lx_exit_cfg80211_exit(); cfg_started = false; }
++  g_hw = NULL; nw_wifi_buffer_pool_configure(0);
++}
+diff --git a/tests/ath10k_qmi_test.c b/tests/ath10k_qmi_test.c
+new file mode 100644
+index 0000000..57cf7fc
+--- /dev/null
++++ b/tests/ath10k_qmi_test.c
+@@ -0,0 +1,232 @@
++/* The ath10k build's M2 path on the host: the production sources of tools/sources-ath10k.txt (ath10k_snoc, its QMI client, the QMI
++ * library, the QRTR router, cfg80211/mac80211) against a simulated WLFW server behind a simulated remote router. The board side does
++ * what boston's BostonWifiModule.cpp does: it describes the SNOC device, carries QRTR packets, replays the remote's NEW_SERVER, serves
++ * board.bin/regdb.bin/firmware-5.bin and refuses ath10k's copy engine power-up (the M2 stop point). Checked: the QMI order (indication
++ * register, no HOST_CAP, MSA info with the board's MSA, MSA ready, capability, regdb with bdf_type 4, the board data byte for byte,
++ * calibration report), FW_READY taken and the core registered, no WLAN_CFG/WLAN_MODE, the MSA never mapped, no SCM assignment, and a
++ * clean stop. Run by tools/test-ath10k-qmi.py. */
++#include "lx_plat.h"
++#include "nw_abi.h"
++#include "nw_control_endpoint.h"
++#include <linux/soc/qcom/qmi.h>
++#include "qmi_wlfw_v01.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++
++#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
++enum { REMOTE_NODE = 13, WLFW_PORT = 0x4001, CTRL_PORT = 0xfffffffe };
++
++/* ---- the platform ---- */
++static uint64_t start_ns;
++static uint64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
++static uint64_t now_ms(void) { return (mono_ns() - start_ns) / 1000000; }
++static uint64_t now_ns(void) { return mono_ns() - start_ns; }
++static void sleep_ms(unsigned ms) { struct timespec t = { 0, (long)(ms ? ms : 1) * 100000L }; nanosleep(&t, NULL); }   /* a tenth: QMI waits are short */
++static int quiet = 1, saw_power_up_refused, saw_probe_fw_failed;
++static void log_line(int level, const char *line) {
++  if (strstr(line, "failed to power on device")) saw_power_up_refused = 1;
++  if (strstr(line, "could not probe fw")) saw_probe_fw_failed = 1;
++  if (!quiet || level <= 3) fprintf(stderr, "[%d] %s\n", level, line);
++}
++static void halt(void) { fprintf(stderr, "FAIL: the module halted\n"); exit(1); }
++static void *dma_alloc(size_t n, uint64_t *bus) { void *p = aligned_alloc(4096, (n + 4095) & ~(size_t)4095); if (p) { memset(p, 0, n); *bus = (uint64_t)(uintptr_t)p; } return p; }
++static void dma_free(size_t n, void *p, uint64_t bus) { (void)n; (void)bus; free(p); }
++static uint64_t dma_map(void *p, size_t n, int dir) { (void)n; (void)dir; return (uint64_t)(uintptr_t)p; }
++static void dma_sync(uint64_t bus, size_t n, int dir) { (void)bus; (void)n; (void)dir; }
++static uint8_t board_bin[9000], regdb_bin[700];
++static const uint8_t firmware5[60] = { 'Q','C','A','-','A','T','H','1','0','K',0,0x77, 1,0,0,0, 4,0,0,0, 0xfc,0xe4,0xb8,0x65, 2,0,0,0, 3,0,0,0,
++  0x40,0,0x1c,0x77, 5,0,0,0, 4,0,0,0, 4,0,0,0, 6,0,0,0, 4,0,0,0, 3,0,0,0 };
++static char served[256];
++static int fw_get(const char *name, const uint8_t **data, size_t *size) {
++  const char *base = strrchr(name, '/'); base = base ? base + 1 : name;
++  strncat(served, base, sizeof served - strlen(served) - 2); strcat(served, " ");
++  if (!strcmp(base, "board.bin")) { *data = board_bin; *size = sizeof board_bin; return 0; }
++  if (!strcmp(base, "regdb.bin")) { *data = regdb_bin; *size = sizeof regdb_bin; return 0; }
++  if (!strcmp(base, "firmware-5.bin")) { *data = firmware5; *size = sizeof firmware5; return 0; }
++  return -ENOENT;
++}
++static void *alloc(size_t n) { return malloc(n ? n : 1); }
++static void poll_board(void);
++static const struct lx_platform platform = { now_ms, sleep_ms, poll_board, log_line, halt, alloc, free, dma_alloc, dma_free, dma_map,
++  dma_sync, fw_get, now_ns, now_ns, NULL, NULL, NULL };
++
++/* ---- the board ---- */
++static uint8_t *registers;
++static int msa_mapped, rails_on_asked, irq_mask_calls;
++static void *map_phys(uint64_t pa, size_t n) {
++  if (pa < 0x82a00000ull + 0x300000 && pa + n > 0x82a00000ull) { msa_mapped = 1; return NULL; }
++  CHECK(pa == 0x22800000 && n == 0x800000);
++  return registers ? registers : (registers = calloc(1, n)); }
++static int rail(const char *supply, int on) { (void)supply; if (on) { rails_on_asked++; return -EAGAIN; } return 0; }   /* M2: no power-up */
++static void irq_mask(unsigned index, int masked) { (void)index; (void)masked; irq_mask_calls++; }
++static int link_up(unsigned ms) { (void)ms; return 1; }
++/* The native control endpoint (WifiNet's on a board with en0): none here, cfg80211's nl80211 binds to this one */
++static int control_send(void *c, uint64_t session, const void *bytes, size_t length) { (void)c; (void)session; (void)bytes; (void)length; return NW_CONTROL_SEND_CLOSED; }
++static void control_wake(void *c) { (void)c; }
++
++/* ---- the remote router and its WLFW server ---- */
++struct packet { struct packet *next; size_t len; uint8_t data[]; };
++static struct packet *queue_head, **queue_tail = &queue_head;
++static void enqueue(const void *data, size_t len) {
++  struct packet *p = malloc(sizeof *p + len); CHECK(p); p->next = NULL; p->len = len; memcpy(p->data, data, len);
++  *queue_tail = p; queue_tail = &p->next; }
++static void poll_board(void) {
++  while (queue_head) {
++    struct packet *p = queue_head; queue_head = p->next; if (!queue_head) queue_tail = &queue_head;
++    nw_wifi_qrtr_rx(p->data, p->len); free(p);
++  }
++}
++static void put32(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
++static uint32_t get32(const uint8_t *b) { uint32_t v; memcpy(&v, b, 4); return v; }
++static void send_from_remote(uint32_t type, uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const void *payload, size_t len) {
++  uint8_t b[32 + 8192]; CHECK(len <= 8192);
++  put32(b, 1); put32(b + 4, type); put32(b + 8, REMOTE_NODE); put32(b + 12, src_port); put32(b + 16, 0); put32(b + 20, (uint32_t)len);
++  put32(b + 24, dst_node); put32(b + 28, dst_port); memcpy(b + 32, payload, len);
++  enqueue(b, 32 + ((len + 3) & ~(size_t)3)); }
++static void respond(uint32_t node, uint32_t port, int type, unsigned msg, unsigned txn, const struct qmi_elem_info *ei, const void *c) {
++  size_t len = 8000; void *m = qmi_encode_message(type, msg, &len, txn, ei, c);   /* len: the most it may take, then what it took */
++  CHECK(m && !IS_ERR(m)); send_from_remote(1, WLFW_PORT, node, port, m, len); kfree(m); }
++
++static int seen[0x40], order[32], norder, hellos, fw_ready_early;
++static uint8_t board_rx[sizeof board_bin], regdb_rx[sizeof regdb_bin];
++static size_t board_len, regdb_len;
++static uint64_t msa_addr; static uint32_t msa_size;
++static int qrtr_send(const void *packet, size_t len) {
++  const uint8_t *b = packet; CHECK(len >= 32 && get32(b) == 1);
++  uint32_t type = get32(b + 4), src_node = get32(b + 8), src_port = get32(b + 12), size = get32(b + 20), dst_node = get32(b + 24), dst_port = get32(b + 28);
++  if (type == 2) { hellos++; return 0; }                       /* HELLO (the remote answers nothing: the replay tells the services) */
++  if (type != 1) return 0;                                     /* other control traffic for the remote's name service */
++  CHECK(dst_node == REMOTE_NODE && dst_port == WLFW_PORT && size >= 7);
++  const uint8_t *q = b + 32; unsigned qtype = q[0], txn = q[1] | q[2] << 8, msg = q[3] | q[4] << 8;
++  CHECK(qtype == QMI_REQUEST && msg < 0x40);
++  seen[msg]++; if (norder < 32) order[norder++] = (int)msg;
++  struct qmi_response_type_v01 ok = { QMI_RESULT_SUCCESS_V01, QMI_ERR_NONE_V01 };
++  switch (msg) {
++  case QMI_WLFW_IND_REGISTER_REQ_V01: { struct wlfw_ind_register_resp_msg_v01 r = { ok, fw_ready_early, fw_ready_early ? QMI_WLFW_FW_READY_V01 : 0 }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_ind_register_resp_msg_v01_ei, &r); break; }
++  case QMI_WLFW_MSA_INFO_REQ_V01: {
++    struct wlfw_msa_info_req_msg_v01 req = {0};
++    CHECK(qmi_decode_message(q, size, wlfw_msa_info_req_msg_v01_ei, &req) >= 0);   /* (it skips the QMI header itself) */
++    msa_addr = req.msa_addr; msa_size = req.size;
++    struct wlfw_msa_info_resp_msg_v01 r = { ok, 1, { { 0x82a00000ull, 0x300000, 1 } } };
++    respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_msa_info_resp_msg_v01_ei, &r); break; }
++  case QMI_WLFW_MSA_READY_REQ_V01: { struct wlfw_msa_ready_resp_msg_v01 r = { ok }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_msa_ready_resp_msg_v01_ei, &r); break; }
++  case QMI_WLFW_CAP_REQ_V01: {
++    static struct wlfw_cap_resp_msg_v01 r;
++    memset(&r, 0, sizeof r); r.resp = ok;
++    r.chip_info_valid = 1; r.chip_info.chip_id = 0x140; r.chip_info.chip_family = 0x4002;
++    r.board_info_valid = 1; r.board_info.board_id = 0xff;
++    r.soc_info_valid = 1; r.soc_info.soc_id = 0x400e0000;
++    r.fw_version_info_valid = 1; r.fw_version_info.fw_version = 0x30403; strcpy(r.fw_version_info.fw_build_timestamp, "2024-01-01 00:00");
++    r.fw_build_id_valid = 1; strcpy(r.fw_build_id, "WLAN.HL.3.4.3-simulated");
++    respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_cap_resp_msg_v01_ei, &r); break; }
++  case QMI_WLFW_BDF_DOWNLOAD_REQ_V01: {
++    static struct wlfw_bdf_download_req_msg_v01 req;
++    memset(&req, 0, sizeof req);
++    CHECK(qmi_decode_message(q, size, wlfw_bdf_download_req_msg_v01_ei, &req) >= 0);
++    int regdb = req.bdf_type_valid && req.bdf_type == 4;
++    uint8_t *to = regdb ? regdb_rx : board_rx; size_t *at = regdb ? &regdb_len : &board_len, cap = regdb ? sizeof regdb_rx : sizeof board_rx;
++    CHECK(req.data_valid && *at + req.data_len <= cap); memcpy(to + *at, req.data, req.data_len); *at += req.data_len;
++    struct wlfw_bdf_download_resp_msg_v01 r = { ok }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_bdf_download_resp_msg_v01_ei, &r); break; }
++  case QMI_WLFW_CAL_REPORT_REQ_V01: {
++    struct wlfw_cal_report_resp_msg_v01 r = { ok }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_cal_report_resp_msg_v01_ei, &r);
++    struct wlfw_fw_ready_ind_msg_v01 ind = { 0 };   /* the firmware is up */
++    respond(src_node, src_port, QMI_INDICATION, QMI_WLFW_FW_READY_IND_V01, 0, wlfw_fw_ready_ind_msg_v01_ei, &ind); break; }
++  case QMI_WLFW_HOST_CAP_REQ_V01: { struct wlfw_host_cap_resp_msg_v01 r = { ok }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_host_cap_resp_msg_v01_ei, &r); break; }
++  default: {   /* WLAN_CFG / WLAN_MODE would mean the copy engines are being powered: not in M2 */
++    struct qmi_response_type_v01 r = { QMI_RESULT_FAILURE_V01, QMI_ERR_NOT_SUPPORTED_V01 };
++    struct wlfw_wlan_mode_resp_msg_v01 m = { r }; respond(src_node, src_port, QMI_RESPONSE, msg, txn, wlfw_wlan_mode_resp_msg_v01_ei, &m); break; }
++  }
++  return 0;
++}
++
++static void run_m2(void) {
++  memset(seen, 0, sizeof seen); norder = hellos = 0; board_len = regdb_len = 0; msa_addr = 0; msa_size = 0;
++  saw_power_up_refused = saw_probe_fw_failed = 0; rails_on_asked = 0; served[0] = 0;
++  static struct nw_board board; memset(&board, 0, sizeof board);
++  board.irq_base = 1000; board.map_phys = map_phys;
++  board.snoc_membase = 0x22800000; board.snoc_membase_len = 0x800000; board.snoc_msa_pa = 0x82a00000; board.snoc_msa_len = 0x300000;
++  board.snoc_irq_count = 12;
++  board.snoc_flags = NW_SNOC_MSA_FIXED_PERM | NW_SNOC_NO_MSA_READY_IND | NW_SNOC_SKIP_HOST_CAP | NW_SNOC_REGDB;
++  board.qrtr_send = qrtr_send; board.rproc_up = link_up; board.snoc_rail = rail; board.snoc_irq_mask = irq_mask;
++  board.debug_mask = 0x300020;   /* QMI | SNOC | BOOT, as the board's default */
++  const struct nw_control_transport transport = { NULL, control_send, control_wake };
++  CHECK(nw_wifi_control_transport_set(&transport) == 0);
++  CHECK(nw_wifi_start(&platform, &board) == 0);
++  CHECK(hellos == 1);
++  /* The board's replay: the remote's name service announced WLFW (0x45, version 1) to the board's router before the module came. */
++  uint32_t ns[5] = { 4 /* NEW_SERVER */, 0x45, 1, REMOTE_NODE, WLFW_PORT };
++  send_from_remote(4, CTRL_PORT, 1, CTRL_PORT, ns, sizeof ns);
++  struct nw_snoc_status st; memset(&st, 0, sizeof st);
++  for (uint64_t until = now_ms() + 10000; now_ms() < until;) {
++    if (!nw_wifi_step()) sleep_ms(nw_wifi_wait_ms(5));
++    nw_wifi_snoc_status(&st);
++    if (st.stage >= NW_SNOC_ST_FW_READY && saw_probe_fw_failed) break;
++  }
++  nw_wifi_snoc_status(&st);
++  fprintf(stderr, "stage %u, wlfw %u:%#x, chip %#x family %#x board %#x soc %#x fw %#x %s; QMI order:", st.stage, st.wlfw_node, st.wlfw_port,
++          st.chip_id, st.chip_family, st.board_id, st.soc_id, st.fw_version, st.fw_build_id);
++  for (int i = 0; i < norder; i++) fprintf(stderr, " %#x", order[i]);
++  fprintf(stderr, "; files: %s\n", served);
++  CHECK(st.stage == NW_SNOC_ST_FW_READY);
++  CHECK(st.wlfw_node == REMOTE_NODE && st.wlfw_port == WLFW_PORT);
++  CHECK(st.chip_id == 0x140 && st.board_id == 0xff && st.soc_id == 0x400e0000 && !strcmp(st.fw_build_id, "WLAN.HL.3.4.3-simulated"));
++  /* icnss2's order without HOST_CAP: IND_REGISTER, MSA_INFO, MSA_READY, CAP, BDF (regdb, then the board data), CAL_REPORT */
++  CHECK(norder >= 6 && order[0] == QMI_WLFW_IND_REGISTER_REQ_V01 && order[1] == QMI_WLFW_MSA_INFO_REQ_V01 &&
++        order[2] == QMI_WLFW_MSA_READY_REQ_V01 && order[3] == QMI_WLFW_CAP_REQ_V01 && order[4] == QMI_WLFW_BDF_DOWNLOAD_REQ_V01);
++  CHECK(!seen[QMI_WLFW_HOST_CAP_REQ_V01] && !seen[QMI_WLFW_WLAN_CFG_REQ_V01] && !seen[QMI_WLFW_WLAN_MODE_REQ_V01]);
++  CHECK(seen[QMI_WLFW_CAL_REPORT_REQ_V01] == 1);
++  CHECK(msa_addr == 0x82a00000ull && msa_size == 0x300000);
++  CHECK(regdb_len == sizeof regdb_bin && !memcmp(regdb_rx, regdb_bin, regdb_len));
++  CHECK(board_len == sizeof board_bin && !memcmp(board_rx, board_bin, board_len));
++  CHECK(seen[QMI_WLFW_BDF_DOWNLOAD_REQ_V01] == 3);   /* regdb in one segment, the board data in two (6144 + 2856) */
++  CHECK(rails_on_asked >= 1 && saw_power_up_refused && saw_probe_fw_failed);   /* the M2 stop point */
++  CHECK(!msa_mapped && registers != NULL);              /* membase mapped, the MSA never */
++  CHECK(st.ce_irqs == 0xfff && st.ce_enabled == 0);     /* twelve CE lines requested, none enabled */
++  nw_wifi_stop();
++  printf("run 1, ath10k M2 (simulated WLFW): IND_REGISTER, MSA_INFO %#llx+%#x, MSA_READY, CAP (chip %#x board %#x soc %#x), regdb (%zu bytes, "
++         "bdf_type 4) and board data (%zu bytes) byte for byte, CAL_REPORT, FW_READY -> core registered; no HOST_CAP, no WLAN_CFG/MODE, "
++         "copy engine power-up refused at the M2 stop point, MSA never mapped, %d CE mask calls, clean stop\n",
++         (unsigned long long)msa_addr, msa_size, st.chip_id, st.board_id, st.soc_id, regdb_len, board_len, irq_mask_calls);
++}
++/* The firmware is up before the driver (FW_READY in the indication registration's reply, as after a host-side icnss2-order
++ * bootstrap): the capability is still read (the HakiOS hunk), then FW_READY is taken at once. Also a second start of the module. */
++static void run_fw_ready_early(void) {
++  memset(seen, 0, sizeof seen); norder = hellos = 0; saw_probe_fw_failed = saw_power_up_refused = 0; served[0] = 0;
++  board_len = regdb_len = 0; fw_ready_early = 1;
++  static struct nw_board board; memset(&board, 0, sizeof board);
++  board.irq_base = 1000; board.map_phys = map_phys;
++  board.snoc_membase = 0x22800000; board.snoc_membase_len = 0x800000; board.snoc_msa_pa = 0x82a00000; board.snoc_msa_len = 0x300000;
++  board.snoc_irq_count = 12;
++  board.snoc_flags = NW_SNOC_MSA_FIXED_PERM | NW_SNOC_NO_MSA_READY_IND | NW_SNOC_SKIP_HOST_CAP | NW_SNOC_REGDB;
++  board.qrtr_send = qrtr_send; board.rproc_up = link_up; board.snoc_rail = rail; board.snoc_irq_mask = irq_mask;
++  board.debug_mask = 0x300020;
++  const struct nw_control_transport transport = { NULL, control_send, control_wake };
++  CHECK(nw_wifi_control_transport_set(&transport) == 0);
++  CHECK(nw_wifi_start(&platform, &board) == 0);
++  uint32_t ns[5] = { 4, 0x45, 1, REMOTE_NODE, WLFW_PORT };
++  send_from_remote(4, CTRL_PORT, 1, CTRL_PORT, ns, sizeof ns);
++  struct nw_snoc_status st; memset(&st, 0, sizeof st);
++  for (uint64_t until = now_ms() + 10000; now_ms() < until;) {
++    if (!nw_wifi_step()) sleep_ms(nw_wifi_wait_ms(5));
++    nw_wifi_snoc_status(&st);
++    if (st.stage >= NW_SNOC_ST_FW_READY && saw_probe_fw_failed) break;
++  }
++  nw_wifi_snoc_status(&st);
++  CHECK(st.stage == NW_SNOC_ST_FW_READY && st.chip_id == 0x140);
++  CHECK(norder == 2 && order[0] == QMI_WLFW_IND_REGISTER_REQ_V01 && order[1] == QMI_WLFW_CAP_REQ_V01);
++  CHECK(saw_probe_fw_failed);
++  nw_wifi_stop();
++  printf("run 2, FW_READY already at the indication registration: IND_REGISTER, CAP (chip %#x), FW_READY -> core registered, "
++         "no MSA/BDF steps; the module started a second time and stopped cleanly\n", st.chip_id);
++}
++int main(int argc, char **argv) {
++  quiet = !(argc > 1 && !strcmp(argv[1], "-v"));
++  start_ns = mono_ns();
++  for (size_t i = 0; i < sizeof board_bin; i++) board_bin[i] = (uint8_t)(i * 7 + 3);
++  for (size_t i = 0; i < sizeof regdb_bin; i++) regdb_bin[i] = (uint8_t)(i * 13 + 1);
++  lx_plat = &platform;
++  run_m2();
++  run_fw_ready_early();
++  return 0;
++}
+diff --git a/tools/apply-ath10k-patches.py b/tools/apply-ath10k-patches.py
+new file mode 100644
+index 0000000..ddc4c9d
+--- /dev/null
++++ b/tools/apply-ath10k-patches.py
+@@ -0,0 +1,32 @@
++#!/usr/bin/env python3
++"""Apply the reviewed ath10k patches (tools/patches/ath10k-*.patch) to the generated out/ath10k-src copies and record their identity
++(out/ath10k-patches.json), as tools/apply-ath12k-patches.py does for ath12k."""
++import hashlib
++import json
++from pathlib import Path
++import subprocess
++
++root = Path(__file__).resolve().parents[1]
++tree = root / "out/ath10k-src"
++upstream = root / "deps/linux/drivers/net/wireless/ath/ath10k"
++records = []
++for patch in sorted((root / "tools/patches").glob("ath10k-*.patch")):
++    targets = sorted({line[6:].split("\t")[0].strip() for line in patch.read_text().splitlines() if line.startswith("+++ b/")})
++    inputs = {}
++    for target in targets:
++        destination = tree / target
++        inputs[target] = destination.read_bytes()
++        if destination.is_symlink():   # patch a copy, never the pinned source behind the link
++            destination.unlink()
++            destination.write_bytes(inputs[target])
++    subprocess.run(["patch", "--batch", "--forward", "--fuzz=0", "--no-backup-if-mismatch", "-p1", "-i", str(patch)], cwd=tree,
++                   check=True, stdout=subprocess.DEVNULL)
++    for target in targets:
++        original = upstream / target
++        records.append({"patch": patch.name, "target": target,
++                        "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
++                        "upstream_sha256": hashlib.sha256(original.read_bytes()).hexdigest() if original.is_file() else None,
++                        "input_sha256": hashlib.sha256(inputs[target]).hexdigest(),
++                        "output_sha256": hashlib.sha256((tree / target).read_bytes()).hexdigest()})
++(root / "out/ath10k-patches.json").write_text(json.dumps(records, indent=2) + "\n")
++print(f"applied {len(records)} ath10k patch targets: {root / 'out/ath10k-patches.json'}")
+diff --git a/tools/patches/ath10k-wpss.patch b/tools/patches/ath10k-wpss.patch
+new file mode 100644
+index 0000000..fa581aa
+--- /dev/null
++++ b/tools/patches/ath10k-wpss.patch
+@@ -0,0 +1,270 @@
++ath10k (Linux v7.0.14) for a WCN399x whose WLAN firmware runs on the WPSS (boston, SM7435): applied by tools/apply-ath10k-patches.py
++to the generated copies in out/ath10k-src (paths relative to drivers/net/wireless/ath/ath10k). ath10k is ISC-licensed; these
++changes are under the same terms.
++
++- mac.c: no ACPI on these boards; ath10k_mac_get_wrdd_regulatory answers -EOPNOTSUPP without CONFIG_ACPI.
++  From HakiOS wifi/lx/ath10k/patches/icnss-bootstrap.patch (HeliumStudio-Dev/hackios-xnu-kernel, MIT, (c) 2025-2026 the HakiOS authors).
++- qmi.c: when the firmware is already ready at the indication registration, the capability request still runs before FW_READY
++  is taken (chip/board/SoC ids). From the same HakiOS patch.
++- snoc.c: no "wifi-firmware" child: use_tz, the IOMMU path compiled out in this module (LX_ATH10K_H). From the same HakiOS patch,
++  kept as an #ifdef so the upstream code stays below it.
++- snoc.c: the restart notifier is the WPSS's ("wpss"), not the modem's ("mpss").
++- snoc.c: the CX/MX supply is "vdd-cx-mx" (boston devicetree qcom,icnss@22800000), not "vdd-0.8-cx-mx".
++- snoc.c, snoc.h, qmi.c: "qcom,snoc-host-cap-skip-quirk", backported from upstream ath10k ("wifi: ath10k: snoc: support skipping
++  host capability QMI request", after v7.0): icnss2 sends no HOST_CAP to the WPSS firmware.
++- snoc.c: ath10k_msa_dump_memory never reads the MSA (XPU-protected while the firmware owns it).
++- qmi.c: optional regdb.bin download (bdf_type 4) before the board data, as icnss2 does, with "unixnu,regdb-download".
++- qmi.c: with qcom,no-msa-ready-indicator, a firmware that was ready at the indication registration gets no second board data
++  download after FW_READY was taken.
++
++--- a/mac.c
+++++ b/mac.c
++@@ -9869,6 +9869,7 @@
++ #define WRD_METHOD "WRDD"
++ #define WRDD_WIFI  (0x07)
++ 
+++#if IS_ENABLED(CONFIG_ACPI)
++ static u32 ath10k_mac_wrdd_get_mcc(struct ath10k *ar, union acpi_object *wrdd)
++ {
++ 	union acpi_object *mcc_pkg;
++@@ -9951,6 +9952,12 @@
++ 	*rd |= COUNTRY_ERD_FLAG;
++ 	return 0;
++ }
+++#else
+++static int ath10k_mac_get_wrdd_regulatory(struct ath10k *ar, u16 *rd)
+++{
+++	return -EOPNOTSUPP;
+++}
+++#endif
++ 
++ static int ath10k_mac_init_rd(struct ath10k *ar)
++ {
++--- a/qmi.c
+++++ b/qmi.c
++@@ -808,6 +808,7 @@
++ static void ath10k_qmi_event_server_arrive(struct ath10k_qmi *qmi)
++ {
++ 	struct ath10k *ar = qmi->ar;
+++	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++ 	int ret;
++ 
++ 	ret = ath10k_qmi_ind_register_send_sync_msg(qmi);
++@@ -815,13 +816,23 @@
++ 		return;
++ 
++ 	if (qmi->fw_ready) {
+++		/* The firmware came up before this driver (a host-side bootstrap ran first): the capability reply still has to be read,
+++		 * for the chip, board and SoC ids the board data and the core registration use (HakiOS icnss-bootstrap.patch). */
+++		if (ath10k_qmi_cap_send_sync_msg(qmi))
+++			return;
++ 		ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_READY_IND);
++ 		return;
++ 	}
++ 
++-	ret = ath10k_qmi_host_cap_send_sync(qmi);
++-	if (ret)
++-		return;
+++	/*
+++	 * Skip the host capability request for the firmware versions which
+++	 * do not support this feature.
+++	 */
+++	if (!test_bit(ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK, &ar_snoc->flags)) {
+++		ret = ath10k_qmi_host_cap_send_sync(qmi);
+++		if (ret)
+++			return;
+++	}
++ 
++ 	ret = ath10k_qmi_msa_mem_info_send_sync_msg(qmi);
++ 	if (ret)
++@@ -907,7 +918,81 @@
++ 	ath10k_snoc_fw_indication(ar, ATH10K_QMI_EVENT_FW_DOWN_IND);
++ 	ath10k_dbg(ar, ATH10K_DBG_QMI, "wifi fw qmi service disconnected\n");
++ }
+++
+++#ifdef LX_ATH10K_H
+++/* icnss2 sends the regulatory database (bdf_type 4) before the board data and ignores its errors; WLAN.HL.3.x firmware on the
+++ * WPSS is driven that way by the vendor host. Asked for with the board's "unixnu,regdb-download" (src/nw_snoc.c). */
+++static void ath10k_qmi_regdb_dnld_send_sync(struct ath10k_qmi *qmi)
+++{
+++	struct wlfw_bdf_download_resp_msg_v01 resp = {};
+++	struct wlfw_bdf_download_req_msg_v01 *req;
+++	struct ath10k *ar = qmi->ar;
+++	const struct firmware *fw = NULL;
+++	unsigned int remaining;
+++	struct qmi_txn txn;
+++	const u8 *temp;
+++	int ret;
++ 
+++	ret = request_firmware(&fw, "regdb.bin", ar->dev);
+++	if (ret || !fw || !fw->size) {
+++		ath10k_info(ar, "qmi regdb.bin not available: %d\n", ret);
+++		goto out;
+++	}
+++
+++	req = kzalloc_obj(*req);
+++	if (!req)
+++		goto out;
+++
+++	temp = fw->data;
+++	remaining = fw->size;
+++	while (remaining) {
+++		req->valid = 1;
+++		req->file_id_valid = 1;
+++		req->file_id = 0;
+++		req->total_size_valid = 1;
+++		req->total_size = fw->size;
+++		req->seg_id_valid = 1;
+++		req->data_valid = 1;
+++		req->end_valid = 1;
+++		req->bdf_type_valid = 1;
+++		req->bdf_type = 4;	/* regdb */
+++		if (remaining > QMI_WLFW_MAX_DATA_SIZE_V01) {
+++			req->data_len = QMI_WLFW_MAX_DATA_SIZE_V01;
+++		} else {
+++			req->data_len = remaining;
+++			req->end = 1;
+++		}
+++		memcpy(req->data, temp, req->data_len);
+++
+++		ret = qmi_txn_init(&qmi->qmi_hdl, &txn, wlfw_bdf_download_resp_msg_v01_ei, &resp);
+++		if (ret < 0)
+++			break;
+++		ret = qmi_send_request(&qmi->qmi_hdl, NULL, &txn, QMI_WLFW_BDF_DOWNLOAD_REQ_V01,
+++				       WLFW_BDF_DOWNLOAD_REQ_MSG_V01_MAX_MSG_LEN, wlfw_bdf_download_req_msg_v01_ei, req);
+++		if (ret < 0) {
+++			qmi_txn_cancel(&txn);
+++			break;
+++		}
+++		ret = qmi_txn_wait(&txn, ATH10K_QMI_TIMEOUT * HZ);
+++		if (ret < 0)
+++			break;
+++		if (resp.resp.result != QMI_RESULT_SUCCESS_V01) {
+++			ret = -resp.resp.error;
+++			break;
+++		}
+++		remaining -= req->data_len;
+++		temp += req->data_len;
+++		req->seg_id++;
+++	}
+++	if (!remaining)
+++		ret = 0;
+++	ath10k_info(ar, "qmi regdb.bin (%zu bytes) download: %d (errors are ignored)\n", fw->size, ret);
+++	kfree(req);
+++out:
+++	release_firmware(fw);
+++}
+++#endif
+++
++ static void ath10k_qmi_event_msa_ready(struct ath10k_qmi *qmi)
++ {
++ 	int ret;
++@@ -916,6 +1001,11 @@
++ 	if (ret)
++ 		goto out;
++ 
+++#ifdef LX_ATH10K_H
+++	if (of_property_read_bool(qmi->ar->dev->of_node, "unixnu,regdb-download"))
+++		ath10k_qmi_regdb_dnld_send_sync(qmi);
+++#endif
+++
++ 	ret = ath10k_qmi_bdf_dnld_send_sync(qmi);
++ 	if (ret)
++ 		goto out;
++@@ -1040,7 +1130,12 @@
++ 		switch (event->type) {
++ 		case ATH10K_QMI_EVENT_SERVER_ARRIVE:
++ 			ath10k_qmi_event_server_arrive(qmi);
+++#ifdef LX_ATH10K_H
+++			/* A firmware that was ready at the indication registration has its board data already: FW_READY was taken. */
+++			if (qmi->no_msa_ready_indicator && !qmi->fw_ready) {
+++#else
++ 			if (qmi->no_msa_ready_indicator) {
+++#endif
++ 				ath10k_info(ar, "qmi not waiting for msa_ready indicator");
++ 				ath10k_qmi_event_msa_ready(qmi);
++ 			}
++--- a/snoc.c
+++++ b/snoc.c
++@@ -45,7 +45,7 @@
++ };
++ 
++ static const char * const ath10k_regulators[] = {
++-	"vdd-0.8-cx-mx",
+++	"vdd-cx-mx",
++ 	"vdd-1.8-xo",
++ 	"vdd-1.3-rfa",
++ 	"vdd-3.3-ch0",
++@@ -1362,6 +1362,9 @@
++ 
++ 	if (of_property_read_bool(dev->of_node, "qcom,snoc-host-cap-8bit-quirk"))
++ 		set_bit(ATH10K_SNOC_FLAG_8BIT_HOST_CAP_QUIRK, &ar_snoc->flags);
+++
+++	if (of_property_read_bool(dev->of_node, "qcom,snoc-host-cap-skip-quirk"))
+++		set_bit(ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK, &ar_snoc->flags);
++ }
++ 
++ int ath10k_snoc_fw_indication(struct ath10k *ar, u64 type)
++@@ -1452,6 +1455,11 @@
++ 	if (!crash_data || !crash_data->ramdump_buf)
++ 		return;
++ 
+++#ifdef LX_ATH10K_H
+++	/* The firmware's memory (MSA) is XPU-protected while the firmware owns it: the CPU never reads it here. */
+++	return;
+++#endif
+++
++ 	mem_layout = ath10k_coredump_get_mem_layout(ar);
++ 	if (!mem_layout)
++ 		return;
++@@ -1550,7 +1558,7 @@
++ 
++ 	ar_snoc->nb.notifier_call = ath10k_snoc_modem_notify;
++ 
++-	notifier = qcom_register_ssr_notifier("mpss", &ar_snoc->nb);
+++	notifier = qcom_register_ssr_notifier("wpss", &ar_snoc->nb);
++ 	if (IS_ERR(notifier)) {
++ 		ret = PTR_ERR(notifier);
++ 		ath10k_err(ar, "failed to initialize modem notifier: %d\n", ret);
++@@ -1604,10 +1612,23 @@
++ 	ath10k_dbg(ar, ATH10K_DBG_QMI, "qmi msa.paddr: %pad , msa.vaddr: 0x%p\n",
++ 		   &ar->msa.paddr,
++ 		   ar->msa.vaddr);
+++
+++	return 0;
+++}
++ 
+++#ifdef LX_ATH10K_H
+++/* No "wifi-firmware" child on these boards: the firmware's memory is TrustZone's (as HakiOS's icnss-bootstrap.patch for SM8150). */
+++static int ath10k_fw_init(struct ath10k *ar)
+++{
+++	ath10k_snoc_priv(ar)->use_tz = true;
++ 	return 0;
++ }
++ 
+++static int ath10k_fw_deinit(struct ath10k *ar)
+++{
+++	return ath10k_snoc_priv(ar)->use_tz ? 0 : -EOPNOTSUPP;
+++}
+++#else
++ static int ath10k_fw_init(struct ath10k *ar)
++ {
++ 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
++@@ -1712,6 +1733,7 @@
++ 
++ 	return 0;
++ }
+++#endif
++ 
++ static const struct of_device_id ath10k_snoc_dt_match[] = {
++ 	{ .compatible = "qcom,wcn3990-wifi",
++--- a/snoc.h
+++++ b/snoc.h
++@@ -51,6 +51,7 @@
++ 	ATH10K_SNOC_FLAG_MODEM_STOPPED,
++ 	ATH10K_SNOC_FLAG_RECOVERY,
++ 	ATH10K_SNOC_FLAG_8BIT_HOST_CAP_QUIRK,
+++	ATH10K_SNOC_FLAG_SKIP_HOST_CAP_QUIRK,
++ };
++ 
++ struct clk_bulk_data;
+diff --git a/tools/prepare-ath10k.sh b/tools/prepare-ath10k.sh
+new file mode 100755
+index 0000000..734fdc5
+--- /dev/null
++++ b/tools/prepare-ath10k.sh
+@@ -0,0 +1,27 @@
++#!/bin/bash
++set -euo pipefail
++# Lays out out/ath10k-src for the SNOC build (ath10k_snoc: a WCN399x whose WLAN firmware runs on a remote processor, boston's WPSS):
++# links to the pinned Linux ath10k sources with empty trace points, the ath/ common headers its sources include from the parent
++# directory, regd.c, and patched copies where this module needs a different behaviour (tools/patches/ath10k-*.patch). Run after
++# tools/prepare.sh, which pins the shared headers and lays out the mac80211/cfg80211/QMI trees.
++cd "$(dirname "$0")/.."
++L=$PWD/deps/linux
++P=$L/drivers/net/wireless/ath
++A=$P/ath10k; O=out/ath10k-src
++rm -rf $O; mkdir -p $O
++for f in $A/*.c $A/*.h; do ln -s $f $O/; done
++# "../ath.h", "../regd.h", "../dfs_pattern_detector.h", "../spectral_common.h" are included relative to the source: out/ holds them.
++for f in ath.h regd.h regd_common.h reg.h dfs_pattern_detector.h spectral_common.h testmode_i.h; do ln -sf $P/$f out/$f; done
++ln -sf $P/regd.c $O/ath_regd.c
++rm -f $O/trace.h
++{ echo '/* Generated by tools/prepare-ath10k.sh: ath10k trace points are empty (no tracing in this module). */'
++  echo '#ifndef LX_ATH10K_TRACE_H'; echo '#define LX_ATH10K_TRACE_H'; echo '#include "core.h"   /* as the original trace.h */'
++  grep -ohE "trace_ath10k_[a-z_0-9]+" $A/*.c $A/*.h | sort -u | while read t; do
++    case $t in *_enabled) echo "#define $t() 0";;
++      *) echo "#define $t(...) ((void)0)";; esac; done
++  echo '#endif'; } > $O/trace.h
++# Sending a command is the condition of the wait in ath10k_wmi_cmd_send: that wait must evaluate it once per round and never after it has
++# succeeded (as tools/prepare.sh does for ath12k).
++rm -f $O/wmi.c; sed '/^int ath10k_wmi_cmd_send(/,/^}/ s/wait_event_timeout(/wait_event_timeout_once(/' $A/wmi.c > $O/wmi.c
++grep -q 'wait_event_timeout_once' $O/wmi.c || { echo "wmi.c patch missed" >&2; exit 1; }
++python3 tools/apply-ath10k-patches.py
+diff --git a/tools/sources-ath10k.txt b/tools/sources-ath10k.txt
+new file mode 100644
+index 0000000..bed8a78
+--- /dev/null
++++ b/tools/sources-ath10k.txt
+@@ -0,0 +1,106 @@
++# source files of the ath10k build (SNOC: a WCN399x whose WLAN firmware runs on a remote processor, boston's WPSS), relative to the
++# module directory; "ath10k:" names out/ath10k-src (tools/prepare-ath10k.sh). The shared runtime of tools/sources.txt without the
++# ath12k, MHI and PCI parts: src/nw_wifi_snoc.c replaces src/nw_wifi.c, src/nw_snoc.c replaces src/nw_pci.c, and ath10k's own
++# debug.c (its messages through lx_log's %pV) replaces src/nw_debug.c.
++src/nw_crypto_mac80211.c
++src/nw_control_wire.c
++src/nw_control.c
++src/nw_cfg80211_os.c
++src/nw_cfg80211_native.c
++src/nw_cfg80211_control.c
++src/nw_cfg80211_encoding.c
++src/nw_crc32.c
++src/nw_device.c
++src/nw_drop_reasons.c
++src/nw_events.c
++src/nw_mainline.c
++src/nw_fils.c
++src/nw_net.c
++src/nw_netdev.c
++src/nw_qrtr.c
++src/nw_rfkill.c
++src/nw_snoc.c
++src/nw_wifi_snoc.c
++shim/src/lx_rt.c
++deps/linux/lib/rbtree.c
++deps/linux/lib/crypto/arc4.c
++generated:cfg80211-native-protocol.c
++generated:cfg80211-native-events.c
++crypto:aes-internal.c
++crypto:aes-internal-enc.c
++crypto:aes-ccm.c
++crypto:aes-gcm.c
++crypto:aes-omac1.c
++crypto:aes-ctr.c
++crypto:aes-siv.c
++mac80211:main.c
++mac80211:driver-ops.c
++mac80211:sta_info.c
++mac80211:scan.c
++mac80211:offchannel.c
++mac80211:ht.c
++mac80211:agg-tx.c
++mac80211:agg-rx.c
++mac80211:vht.c
++mac80211:he.c
++mac80211:eht.c
++mac80211:iface.c
++mac80211:link.c
++mac80211:rate.c
++mac80211:cfg.c
++mac80211:rx.c
++mac80211:tx.c
++mac80211:key.c
++mac80211:util.c
++mac80211:parse.c
++mac80211:wme.c
++mac80211:chan.c
++mac80211:mlme.c
++mac80211:status.c
++mac80211:s1g.c
++mac80211:ibss.c
++mac80211:michael.c
++mac80211:tkip.c
++mac80211:wep.c
++mac80211:wpa.c
++mac80211:spectmgmt.c
++mac80211:tdls.c
++mac80211:ocb.c
++mac80211:airtime.c
++mac80211:uhr.c
++mac80211:wbrf.c
++cfg80211:core.c
++cfg80211:scan.c
++cfg80211:chan.c
++cfg80211:util.c
++cfg80211:mlme.c
++cfg80211:sme.c
++cfg80211:reg.c
++cfg80211:radiotap.c
++cfg80211:ibss.c
++cfg80211:mesh.c
++cfg80211:ap.c
++cfg80211:ocb.c
++qmi:qmi_interface.c
++qmi:qmi_encdec.c
++# ath10k (Linux v7.0.14) as ath10k_core + ath10k_snoc are built with CONFIG_ATH10K_SNOC, without debugfs, tracing, LEDs, thermal,
++# spectral, testmode, coredump, WoW; plus ath/regd.c (ath.ko's regulatory part, the only one ath10k calls)
++ath10k:core.c
++ath10k:ce.c
++ath10k:hw.c
++ath10k:htc.c
++ath10k:htt.c
++ath10k:htt_rx.c
++ath10k:htt_tx.c
++ath10k:mac.c
++ath10k:wmi.c
++ath10k:wmi-tlv.c
++ath10k:bmi.c
++ath10k:p2p.c
++ath10k:swap.c
++ath10k:txrx.c
++ath10k:debug.c
++ath10k:snoc.c
++ath10k:qmi.c
++ath10k:qmi_wlfw_v01.c
++ath10k:ath_regd.c
+diff --git a/tools/test-ath10k-qmi.py b/tools/test-ath10k-qmi.py
+new file mode 100755
+index 0000000..023636f
+--- /dev/null
++++ b/tools/test-ath10k-qmi.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Run the ath10k build's M2 path (tests/ath10k_qmi_test.c) on the host: the production sources of tools/sources-ath10k.txt with
++ASan/UBSan against a simulated WLFW server behind a simulated remote router (no hardware)."""
++import hashlib
++import json
++import os
++from pathlib import Path
++import shlex
++import shutil
++import subprocess
++from concurrent.futures import ThreadPoolExecutor
++root = Path(__file__).resolve().parents[1]
++out = root / "out/ath10k-qmi-test"
++out.mkdir(parents=True, exist_ok=True)
++(out / "report.json").unlink(missing_ok=True)
++subprocess.run(["bash", str(root / "tools/prepare.sh")], check=True, stdout=subprocess.DEVNULL)
++subprocess.run(["bash", str(root / "tools/prepare-ath10k.sh")], check=True, stdout=subprocess.DEVNULL)
++compiler = shutil.which("clang")
++# Linux's QMI codec stores TLV fields unaligned by design (arm64 takes unaligned accesses to normal memory): not a finding here.
++flags = ["-std=gnu11", "-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize=alignment", "-fno-omit-frame-pointer",
++    "-DCONFIG_ATH10K_DEBUG", "-DCONFIG_CFG80211=1", "-DCONFIG_MAC80211=1", "-DCONFIG_MAC80211_STA_HASH_MAX_SIZE=0",
++    '-DCONFIG_MAC80211_RC_DEFAULT=""', "-fno-strict-aliasing", "-fwrapv", "-ffunction-sections",
++    "-Wno-incompatible-pointer-types", "-Wno-pointer-sign", "-Wno-macro-redefined", "-w",
++    "-I", str(root / "shim/ath10k"), "-include", "lx_pci.h", "-include", "lx_ath10k.h"]
++for directory in ("shim/include", "include", "src", "out/pinned", "out"):
++    flags += ["-I", str(root / directory)]
++trees = {"ath10k": ["-I", str(root / "out/ath10k-src")], "qmi": ["-I", str(root / "out/os-src")]}
++jobs = []
++for line in ["tests/ath10k_qmi_test.c", *(root / "tools/sources-ath10k.txt").read_text().splitlines()]:
++    line = line.strip()
++    if not line or line.startswith("#"): continue
++    tree, _, name = line.partition(":") if ":" in line else ("", "", line)
++    if tree == "ath10k": source = root / "out/ath10k-src" / name
++    elif tree == "qmi": source = root / "out/os-src" / name
++    elif tree in ("mac80211", "cfg80211", "crypto"): source = root / "out" / tree / name
++    elif tree == "generated": source = root / "out" / name
++    else: source = root / name
++    extra = list(trees.get(tree, trees["ath10k"] if name.startswith(("src/", "tests/")) else []))
++    if tree in ("mac80211", "cfg80211"): extra += ["-I", str(root / "out" / tree)]
++    if tree == "crypto" or name == "src/nw_crypto_mac80211.c": extra += ["-I", str(root / "shim/crypto"), "-I", str(root / "out/crypto")]
++    if name in ("src/nw_fils.c", "src/nw_crypto_mac80211.c"): extra += ["-I", str(root / "out/mac80211")]
++    if name.startswith("src/nw_cfg80211_"): extra = ["-I", str(root / "out/cfg80211")]
++    if tree == "crypto" and name == "aes-siv.c": extra += ["-Daes_siv_encrypt=nw_aes_siv_encrypt", "-Daes_siv_decrypt=nw_aes_siv_decrypt"]
++    destination = out / ((tree + "_" if tree else "") + source.stem + ".o")
++    jobs.append((source, destination, extra))
++def compile(job):
++    source, destination, extra = job
++    dependency = destination.with_suffix(".d")
++    identity = destination.with_suffix(".inputs.json")
++    command = [compiler, "-c", *extra, *flags, "-MD", "-MF", str(dependency), str(source), "-o", str(destination)]
++    if identity.exists() and destination.exists():
++        record = json.loads(identity.read_text())
++        if record["command"] == command and record["object_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest() and all(
++            Path(name).is_file() and hashlib.sha256(Path(name).read_bytes()).hexdigest() == digest
++            for name, digest in record["dependencies"].items()): return
++    result = subprocess.run(command, capture_output=True, text=True)
++    destination.with_suffix(".log").write_text(result.stdout + result.stderr)
++    if result.returncode: raise RuntimeError(f"{source}: {result.stderr[-3500:]}")
++    names = shlex.split(dependency.read_text().replace("\\\n", "").partition(":")[2])
++    identity.write_text(json.dumps({"command": command, "object_sha256": hashlib.sha256(destination.read_bytes()).hexdigest(),
++        "dependencies": {str(Path(name).absolute()): hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in names}}) + "\n")
++with ThreadPoolExecutor(8) as pool: list(pool.map(compile, jobs))
++result = subprocess.run([compiler, "-fsanitize=address,undefined", "-fno-sanitize=alignment", "-Wl,-dead_strip", *[str(p) for _, p, _ in jobs], "-o", str(out / "ath10k-qmi-test")],
++                        capture_output=True, text=True)
++if result.returncode: raise SystemExit(result.stderr)
++result = subprocess.run([str(out / "ath10k-qmi-test")], capture_output=True, text=True, timeout=60,
++                        env={**os.environ, "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"})
++print(result.stdout, end=""); print(result.stderr, end="")
++if result.returncode: raise SystemExit(result.returncode)
++(out / "report.json").write_text(json.dumps({"passed": True, "driver": "ath10k_snoc", "firmware_simulated": True, "hardware_verified": False,
++    "output": result.stdout, "sanitizers": ["address", "undefined"]}, indent=2) + "\n")

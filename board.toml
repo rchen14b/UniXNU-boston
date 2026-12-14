@@ -257,6 +257,9 @@ archives = [
   # gopfb-*.patch, gopfb8796-*.patch); CONFIG_XNU_NATIVE_LEGACY_DISPLAY=y in configs/ios16.config. Frames are copied by the CPU.
   # dizi's iPadOS (10063) versions of those files, with its Adreno direct scanout, are kept in package/dizi-ipados/.
   "build-gop-legacy-display-20H392.py",
+  # The WiFi module's ath10k build (drivers/Ath12kWifi + tools/sources-ath10k.txt: Linux ath10k_snoc, mac80211/cfg80211, QMI, QRTR) as
+  # build/ath10k-wifi/libAth10kWifi.a, linked through CONFIG_XNU_EXTRA_LD_ARCHIVES; run by package/BostonWifiModule.cpp (USB `wifi up`).
+  "build-ath10k-wifi.py",
   # The live USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp), started at bsd_init with ruan-usbdbg=1.
   "build-usb-debug.py",
   # The Adreno 710 kernel driver (the ruan port's gpu 17/18): UniXNU's Adreno740 driver + ArmSmmu4K/AdrenoPM4 kits with

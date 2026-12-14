@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // BostonWifiWpss.cpp - boston (Moto G Stylus 5G 2024, SM7435 "parrot"): the host thread of the Wi-Fi processor (WPSS) bring-up and the
 // USB console's `wifi` command. Milestone M1 of the Wi-Fi plan: the WPSS boots and the WLAN firmware's QMI service WLFW (0x45) appears.
+// M2/M3 (`wifi up`): the WiFi module (BostonWifiModule.cpp, thread "boston-wlan") is started over the WPSS's QRTR link once WLFW is there.
 // From UniXNU-asteroids/ruan package/RuanWifiWpss.cpp (the ruan port's host for filipnavara/UniXNU-asteroids 9f07af3 WpssProbe.cpp:
 // polled thread, ruan_smc_call from RuanZap.h for the secure calls, AdspFirmware.c's "modem:NAME" images read in place from modem_a),
 // with boston's values and these changes:
@@ -50,7 +51,11 @@ constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x80860000, k
 constexpr uint64_t kMetaPa = 0x8bd00000;   // mpss_region@8bc00000 + 1 MiB (the fallback for the PAS metadata)
 constexpr uint64_t kWpssRegion = 0x85300000, kWpssRegionSize = 0x1900000;
 constexpr unsigned kTcs = 1, kPollMs = 5, kIdlePollMs = 20;
-constexpr uint32_t kReqSurvey = 1, kReqBoot = 2, kReqStop = 4;
+constexpr uint32_t kReqSurvey = 1, kReqBoot = 2, kReqStop = 4, kReqUp = 8;
+constexpr unsigned kModulePollMs = 2;   // while the WiFi module has the link: QMI round trips wait for this thread's GLINK poll
+constexpr uint32_t kModuleStopMs = 15000;
+unsigned gUpMode = 2;                   // the mode of the next kReqUp (boston_wlan::start)
+unsigned gAutoUp;                       // boston-wifi=3/4: the mode started after the boot reaches WLFW (2 or 3; 0 none)
 enum {BusyNone = 0, BusySurvey = 1, BusyBoot = 2, BusyStop = 3};
 
 struct Window {IOMemoryMap *map; volatile uint8_t *va;};
@@ -350,10 +355,30 @@ void worker(void *, wait_result_t) {
                 printf("boston wifi: boot (M1: PAS 6, SMP2P, GLINK IPCRTR, QRTR) ------------------------------\n");
                 const int rc = boston_wpss::boot();
                 printf("boston wifi: boot returned %d: stage %d\n", rc, boston_wpss::stats[0]);
+                if (gAutoUp && boston_wpss::stats[0] == 11 && !boston_wlan::running()) {   // boston-wifi=3/4: on to M2/M3
+                    printf("boston wifi: up (boot-arg: M%u) ---------------------------------------------------------------\n", gAutoUp);
+                    printf("boston wifi: up: %d\n", boston_wlan::start(gAutoUp));
+                }
+            }
+            if ((request & kReqUp) && !(request & kReqStop)) {
+                if (!boston_wpss::running() || boston_wpss::stats[0] != 11) {
+                    printf("boston wifi: up: refused: WLFW (0x45) is not there (stage %d); `wifi boot` first\n", boston_wpss::stats[0]);
+                } else {
+                    printf("boston wifi: up (M%u: the WiFi module over the WPSS's QRTR link) -------------------------------\n", gUpMode);
+                    const int rc = boston_wlan::start(gUpMode);
+                    printf("boston wifi: up: %d\n", rc);
+                }
             }
             if (request & kReqStop) {
                 gBusy = BusyStop;
                 printf("boston wifi: stop ---------------------------------------------------------------------\n");
+                if (boston_wlan::running()) {
+                    // The module first (WLAN mode off over QMI, its sockets closed): this thread keeps the link polled meanwhile.
+                    boston_wlan::requestStop();
+                    const bool stopped = boston_wpss_host::waitUntil(kModuleStopMs, [](void *) {return !boston_wlan::running();}, nullptr);
+                    printf("boston wifi: stop: the WiFi module %s\n", stopped ? "stopped" : "DID NOT STOP in time (the WPSS is stopped anyway)");
+                    boston_wpss::moduleDetach();
+                }
                 const int rc = boston_wpss::stop();
                 printf("boston wifi: stop returned %d: stage %d\n", rc, boston_wpss::stats[0]);
             }
@@ -361,7 +386,7 @@ void worker(void *, wait_result_t) {
         }
         if (boston_wpss::running()) {
             boston_wpss::service();
-            waitRequest(boston_wpss::pending() ? 1 : kIdlePollMs);
+            waitRequest(boston_wpss::pending() ? 1 : boston_wpss::moduleAttached() ? kModulePollMs : kIdlePollMs);
         } else {
             waitRequest(3600u * 1000u);
         }
@@ -384,11 +409,12 @@ bool ensureThread() {
 // ---- what BostonWpssProbe.cpp uses (on the thread above only) ----
 namespace boston_wpss_host {
 void ring(uint32_t client, uint32_t signal) {wr(gIpcc, QCOM_IPCC_SEND, qcom_ipcc_id(client, signal));}
+void wake() {thread_wakeup((event_t)&gRequest);}
 bool waitUntil(uint32_t ms, bool (*done)(void *), void *context) {
     for (uint32_t waited = 0; !done(context); waited += kPollMs) {
         if (waited >= ms) return done(context);
         boston_wpss::service();
-        IOSleep(boston_wpss::pending() ? 1 : kPollMs);
+        IOSleep(boston_wpss::pending() ? 1 : boston_wpss::moduleAttached() ? kModulePollMs : kPollMs);
     }
     return true;
 }
@@ -520,12 +546,14 @@ extern "C" void boston_wifi_init(void) {
     PE_parse_boot_argn("boston-wifi", &mode, sizeof mode);
     if (!mode) return;
     PE_parse_boot_argn("boston-wifi-delay", &delay, sizeof delay);
-    if (mode > 2) printf("boston wifi: boston-wifi=%u: only stages 1 (survey) and 2 (boot) exist; running both\n", mode);
+    if (mode > 4) printf("boston wifi: boston-wifi=%u: stages are 1 (survey), 2 (boot), 3 (boot + M2), 4 (boot + M3); running 4\n", mode);
+    if (mode >= 3) gAutoUp = mode >= 4 ? 3 : 2;   // boot, then boston_wlan::start(gAutoUp)
     gDelay = delay;
     __atomic_fetch_or(&gRequest, kReqSurvey | (mode >= 2 ? kReqBoot : 0), __ATOMIC_ACQ_REL);
     if (ensureThread()) {
         post(0);
-        printf("boston wifi: boston-wifi=%u: %s in %u s on thread boston-wifi\n", mode, mode >= 2 ? "survey + boot" : "survey", delay);
+        printf("boston wifi: boston-wifi=%u: %s in %u s on thread boston-wifi\n", mode,
+               mode >= 4 ? "survey + boot + M3" : mode == 3 ? "survey + boot + M2" : mode == 2 ? "survey + boot" : "survey", delay);
     }
 }
 
@@ -542,8 +570,9 @@ extern "C" int boston_wifi_command(const char *args, char *out, size_t size) {
         return 0;
     }
     if (word(args, "help")) {
-        endLine(out, size, snprintf(out, size, "[usb] WIFI: wifi [status|survey|boot|stop|svc]; boot-args boston-wifi=1 (survey) / 2 (boot) "
-                                    "boston-wifi-delay=S boston-wifi-fw=PATH boston-wifi-again=1 boston-wifi-meta=1 boston-wifi-order=1"));
+        endLine(out, size, snprintf(out, size, "[usb] WIFI: wifi [status|survey|boot|up [2|3]|lx|down|stop|svc]; boot-args boston-wifi=1 "
+                                    "(survey) / 2 (boot) / 3 (boot + M2) / 4 (boot + M3) boston-wifi-delay=S boston-wifi-fw=PATH "
+                                    "boston-wifi-again=1 boston-wifi-meta=1 boston-wifi-order=1; boston-wlan-* (BostonWifiModule.cpp)"));
         return 0;
     }
     if (word(args, "svc") || word(args, "services")) {
@@ -578,6 +607,32 @@ extern "C" int boston_wifi_command(const char *args, char *out, size_t size) {
                                     "(st 11 wlfw = M1 passed)"));
         return 0;
     }
+    if (word(args, "up")) {
+        const char *m = args + 2;
+        while (*m == ' ') ++m;
+        const unsigned mode = *m == '3' ? 3 : 2;
+        if (!boston_wpss::running() || boston_wpss::stats[0] != 11) {
+            endLine(out, size, snprintf(out, size, "[usb] WIFI: up refused: WLFW is not there (st %d %s); `wifi boot` first",
+                                        boston_wpss::stats[0], stageName(boston_wpss::stats[0])));
+            return -19;
+        }
+        if (boston_wlan::running()) {endLine(out, size, snprintf(out, size, "[usb] WIFI: the module runs already; `wifi lx`")); return -16;}
+        gUpMode = mode;
+        post(kReqUp);
+        endLine(out, size, snprintf(out, size, "[usb] WIFI: up started (M%u: %s); `wifi lx` for the module's stage, \"boston wlan:\" lines "
+                                    "in the log", mode, mode == 3 ? "through WMI ready to the wiphy" : "QMI to FW_READY, no copy engine power-up"));
+        return 0;
+    }
+    if (word(args, "lx") || word(args, "wlan")) {
+        boston_wlan::statusLine(out, size);
+        return 0;
+    }
+    if (word(args, "down")) {
+        if (!boston_wlan::running()) {endLine(out, size, snprintf(out, size, "[usb] WIFI: the module is not running")); return -19;}
+        boston_wlan::requestStop();
+        endLine(out, size, snprintf(out, size, "[usb] WIFI: module stop asked (the WPSS keeps running; `wifi stop` stops both)"));
+        return 0;
+    }
     if (word(args, "stop")) {
         const bool booting = gBusy == BusyBoot || (__atomic_load_n(&gRequest, __ATOMIC_ACQUIRE) & kReqBoot);
         if (!boston_wpss::running() && !booting) {
@@ -590,7 +645,7 @@ extern "C" int boston_wifi_command(const char *args, char *out, size_t size) {
                                     "off, votes off; see the log", booting ? " (after the boot in progress)" : ""));
         return 0;
     }
-    endLine(out, size, snprintf(out, size, "[usb] WIFI: unknown \"%.24s\"; wifi [status|survey|boot|stop|svc|help]", args));
+    endLine(out, size, snprintf(out, size, "[usb] WIFI: unknown \"%.24s\"; wifi [status|survey|boot|up|lx|down|stop|svc|help]", args));
     return -22;
 }
 
@@ -599,7 +654,8 @@ extern "C" int boston_wifi_command(const char *args, char *out, size_t size) {
 extern "C" unsigned boston_wifi_log(unsigned i, char *out, unsigned len) {
     static const char *const names[4] = {"note", "services", "crash", "host"};
     const char *lines[4] = {boston_wpss::text, boston_wpss::services, boston_wpss::crash, gHostText};
-    if (i >= 4 || !out || !len) return 0;
+    if (!out || !len) return 0;
+    if (i >= 4) return boston_wlan::logLine(i - 4, out, len);   // then the WiFi module's recent lines
     return (unsigned)endLine(out, len, snprintf(out, len, "[usb] WIFI.%s: %s", names[i], lines[i][0] ? lines[i] : "-"));
 }
 
