@@ -66,6 +66,8 @@ extern "C" int ruan_backlight_reg(uint8_t reg, int value) __attribute__((weak_im
 extern "C" struct ruan_backlight_state g_ruan_backlight __attribute__((weak_import));
 extern "C" char ruan_bl_mirror_status[96] __attribute__((weak_import));
 extern "C" int boston_backlight_command(const char *args, char *out, size_t size) __attribute__((weak_import));   // BostonBacklight.cpp
+extern "C" int boston_survey_command(const char *args, char *out, size_t size) __attribute__((weak_import));      // BostonSurvey.c
+extern "C" int boston_audio_command(const char *args, char *out, size_t size) __attribute__((weak_import));       // BostonAudio.c
 extern "C" volatile uint32_t ruan_touch_multi __attribute__((weak_import));   // RuanInput.c / novatek: multi-finger reports
 extern "C" volatile uint32_t ruan_touch_maxfingers __attribute__((weak_import));
 extern "C" volatile uint32_t ruan_touch_lastmulti[4] __attribute__((weak_import));
@@ -648,6 +650,9 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         unsigned i = 0;
         for (; &ruan_video_log && ruan_video_log(i, buf, sizeof(buf)); ++i) s.reply.writeStr(buf);
         if (!i) s.reply.writeStr("[usb] VIDEO.LOG: not linked\r\n");
+    } else if (&boston_audio_command && (strEq(raw, "audio") || strStarts(raw, "audio "))) {
+        boston_audio_command(raw + 5, buf, sizeof(buf));
+        s.reply.writeStr(buf);
     } else if (strEq(raw, "audio") || strEq(raw, "sound")) {
         if (&ruan_audio_status_str && ruan_audio_status_str) {
             snprintf(buf, sizeof(buf), "[usb] AUDIO: %s\r\n", ruan_audio_status_str());
@@ -686,6 +691,9 @@ static void handleCommand(TerminalSession &s, const char *raw) {
             s.reply.writeStr(buf);
             if (&ruan_bl_mirror_status) {snprintf(buf, sizeof(buf), "[usb] BACKLIGHT %s\r\n", ruan_bl_mirror_status); s.reply.writeStr(buf);}
         }
+    } else if (strEq(raw, "survey") || strStarts(raw, "survey ")) {
+        if (&boston_survey_command) { boston_survey_command(raw + 6, buf, sizeof(buf)); s.reply.writeStr(buf); }
+        else s.reply.writeStr("[usb] SURVEY: not built\r\n");
     } else if (strEq(raw, "battery") || strEq(raw, "power")) {
         // g_boston_battery (package/BostonBattery.c) declared at file scope above (weak_import)
         if (&g_boston_battery) {
