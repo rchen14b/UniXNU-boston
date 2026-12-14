@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Firmware files for the remote processors (they are never part of the build), from one of two places:
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
-//   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
+//   FAT volume (ext4 on boston: Ext4Volume.c) read in place through the UFS driver (read only; nothing is installed and the boot
+//   image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
 // Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
 // bring-up.
@@ -14,6 +15,7 @@
 #include <sys/kauth.h>
 #include <IOKit/IOLib.h>
 #include "FatVolume.h"
+#include "Ext4Volume.h"
 #include "QcomMdt.h"
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
@@ -32,6 +34,30 @@ struct partition {
 };
 static struct partition *gPart;
 static FatVolume *gVolume;
+static Ext4Volume *gExt4;   // boston: modem_a is ext4; one of gVolume / gExt4 is set once mounted
+
+// A file of either kind of volume.
+typedef struct {
+    FatFile fat;
+    Ext4File ext;
+    uint64_t size;
+    uint8_t directory;
+} FwFile;
+static int fwOpen(const char *path, FwFile *f)   // 0, or FatNotFound / another negative Fat*/Ext4* code (they share their values)
+{
+    if (gExt4) {
+        const int rc = ext4_open(gExt4, path, &f->ext);
+        f->size = f->ext.size; f->directory = f->ext.directory;
+        return rc;
+    }
+    const int rc = fat_open(gVolume, path, &f->fat);
+    f->size = f->fat.size; f->directory = f->fat.directory;
+    return rc;
+}
+static int fwRead(const FwFile *f, uint64_t offset, void *to, size_t length)
+{
+    return gExt4 ? ext4_read(gExt4, &f->ext, offset, to, length) : fat_read(gVolume, &f->fat, offset, to, length);
+}
 
 // Bytes of the partition: whole blocks straight into to, the ends of a range through the one-block cache.
 static int partitionRead(void *context, uint64_t offset, void *to, size_t length)
@@ -62,33 +88,40 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
 static int mountPartition(void)
 {
     static const char *const names[] = {"modem_a", "modem_b"};
-    if (gVolume) return 0;
+    if (gVolume || gExt4) return 0;
     if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
     struct partition *p = IOMallocType(struct partition);
     FatVolume *v = IOMallocType(FatVolume);
+    Ext4Volume *e = IOMallocType(Ext4Volume);
     int rc = ENOENT;
+    bool ext4 = false;
     for (unsigned i = 0; i < 2 && rc; ++i) {
         uint64_t blocks = 0;
         // ENXIO while the UFS driver is not ready yet: the caller tries again later
         if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
         p->cached = UINT64_MAX;
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+        if (rc) {  // boston: the firmware partition is ext4
+            p->cached = UINT64_MAX;
+            rc = ext4_mount(e, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
+            ext4 = !rc;
+        }
     }
-    if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); return rc;}
+    if (rc) {IOFreeType(p, struct partition); IOFreeType(v, FatVolume); IOFreeType(e, Ext4Volume); return rc;}
     gPart = p;
-    gVolume = v;
+    if (ext4) {gExt4 = e; IOFreeType(v, FatVolume);} else {gVolume = v; IOFreeType(e, Ext4Volume);}
     return 0;
 }
 
 struct modem_image {
     QcomMdtSplit split;
-    FatFile piece[QCOM_MDT_MAX_SEGMENTS];
+    FwFile piece[QCOM_MDT_MAX_SEGMENTS];
 };
 
 static int pieceRead(void *context, unsigned piece, uint64_t offset, void *to, size_t length)
 {
     struct modem_image *m = context;
-    return fat_read(gVolume, &m->piece[piece], offset, to, length);
+    return fwRead(&m->piece[piece], offset, to, length);
 }
 
 static int openModem(const char *name, struct modem_image **image, uint64_t *size)
@@ -98,19 +131,19 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     if (rc) return rc;
     struct modem_image *m = IOMallocType(struct modem_image);
     snprintf(path, sizeof path, "image/%s.b00", name);
-    FatFile headers;
-    rc = fat_open(gVolume, path, &headers);
+    FwFile headers;
+    rc = fwOpen(path, &headers);
     if (rc == FatNotFound) rc = ENOENT;
     else if (rc) rc = EIO;
     else if (headers.size < 52 || headers.size > 64 * 1024) rc = EFTYPE;
     uint8_t *bytes = rc ? NULL : IOMallocData(headers.size);
-    if (!rc && fat_read(gVolume, &headers, 0, bytes, headers.size)) rc = EIO;
+    if (!rc && fwRead(&headers, 0, bytes, headers.size)) rc = EIO;
     if (!rc && qcom_mdt_split(&m->split, bytes, headers.size)) rc = EFTYPE;
     if (bytes) IOFreeData(bytes, headers.size);
     for (unsigned i = 0; !rc && i < m->split.count; ++i) {
         if (!m->split.piece[i].size) continue;
         snprintf(path, sizeof path, "image/%s.b%02u", name, i);
-        if (fat_open(gVolume, path, &m->piece[i])) rc = ENOENT;
+        if (fwOpen(path, &m->piece[i])) rc = ENOENT;
         else if (m->piece[i].size < m->split.piece[i].size) rc = EFTYPE;
     }
     if (rc) {IOFreeType(m, struct modem_image); return rc;}
@@ -188,14 +221,14 @@ int asteroids_modem_file(const char *path, uint8_t **data, size_t *size)
     *data = NULL; *size = 0;
     int rc = mountPartition();
     if (rc) return rc;
-    FatFile file;
-    rc = fat_open(gVolume, path, &file);
+    FwFile file;
+    rc = fwOpen(path, &file);
     if (rc == FatNotFound) return ENOENT;
     if (rc) return EIO;
     if (file.directory || !file.size || file.size > 16u * 1024 * 1024) return EFTYPE;
     uint8_t *bytes = IOMallocData(file.size);
     if (!bytes) return ENOMEM;
-    if (fat_read(gVolume, &file, 0, bytes, file.size)) {IOFreeData(bytes, file.size); return EIO;}
+    if (fwRead(&file, 0, bytes, file.size)) {IOFreeData(bytes, file.size); return EIO;}
     *data = bytes; *size = file.size;
     return 0;
 }
@@ -205,6 +238,6 @@ int asteroids_modem_list(const char *path, char *out, size_t cap)
 {
     int rc = mountPartition();
     if (rc) return rc;
-    rc = fat_list(gVolume, path, out, cap);
+    rc = gExt4 ? ext4_list(gExt4, path, out, cap) : fat_list(gVolume, path, out, cap);
     return rc == FatNotFound ? ENOENT : rc ? EIO : 0;
 }

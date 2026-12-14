@@ -197,6 +197,44 @@ amps_probe(char *out, size_t size)
 	printf("boston audio: %s", out);
 }
 
+/* ---- the audio DSP (BostonAdsp.cpp) ---- */
+#include "ShengAdsp.h"
+extern volatile int32_t boston_adsp_diag[4];
+extern char boston_adsp_opens[96];
+/* The DSP's battery manager opens PMIC_RTR_ADSP_APPS and PMIC_LOGS_ADSP_APPS (live DT glink-edge); asteroids opens the first from its
+ * battery driver. boston reads the battery itself (BostonBattery.c), so these listeners only accept the channels and count what comes. */
+static volatile int32_t pmic_rx[2], pmic_up[2];
+static void pmic_state(void *context, int up) { pmic_up[(uintptr_t)context] = up; }
+static void pmic_receive(void *context, const uint8_t *data, uint32_t length) { (void)data; (void)length; pmic_rx[(uintptr_t)context]++; }
+static const ShengAdspClient pmic_client = { pmic_state, pmic_receive };
+extern int boston_adsp_start(unsigned mode);
+extern void boston_adsp_firmware(const char *name);
+extern volatile int32_t native_adsp_stats[16];
+extern char native_adsp_text[96];
+extern volatile int32_t native_qrtr_stats[16];   /* ShengQrtr.c: the IPC router on IPCRTR and its service locator */
+extern char native_qrtr_text[96];
+
+static void
+adsp_status(char *out, size_t size)
+{
+	const volatile int32_t *s = native_adsp_stats;
+	/* [0] stage (negative: the step that failed) 1 mapped 2 surveyed 3 firmware 4 smp2p 5 doorbells 6 load_state 7 rails 9 loaded
+	 * 10 started 11 ready 12 glink 13 channel; [1] error, [3] DSP slave bits, [4] items, [7] adsp KiB, [8] ms to ready, [9]/[10] glink
+	 * messages in/out, [11] channels up | version agreed << 14 */
+	snprintf(out, size, "[usb] AUDIO adsp: stage %d error %d irq %d slave %#x items %#x qmp %#x KiB %d ready_ms %d glink in %d out %d chan %#x "
+	    "unserved %d scm %#x/%#x votes %#x | %s\r\n", s[0], s[1], s[2], s[3], s[4], s[5], s[7], s[8], s[9], s[10], s[11], s[12], s[13], s[14],
+	    s[15], native_adsp_text);
+	/* [0] router stage (2 link up, 3 the DSP's hello), [1] packets in, [6] locator requests, [7] answers, [9] services announced */
+	const volatile int32_t *q = native_qrtr_stats;
+	char more[200];
+	snprintf(more, sizeof(more), "[usb] AUDIO qrtr: stage %d in %d out %d bad %d locator %d/%d node %d services %d | %s\r\n", q[0], q[1], q[4], q[3],
+	    q[6], q[7], q[8], q[9], native_qrtr_text);
+	strlcat(out, more, size);
+	snprintf(more, sizeof(more), "[usb] AUDIO diag: fatal_ms %d at glink %d/%d, unserved %d [%s], pmic up %d/%d rx %d/%d\r\n", boston_adsp_diag[0],
+	    boston_adsp_diag[1], boston_adsp_diag[2], boston_adsp_diag[3], boston_adsp_opens, pmic_up[0], pmic_up[1], pmic_rx[0], pmic_rx[1]);
+	strlcat(out, more, size);
+}
+
 /* USB `audio [stage]` */
 int
 boston_audio_command(const char *args, char *out, size_t size)
@@ -205,7 +243,19 @@ boston_audio_command(const char *args, char *out, size_t size)
 	if (!tlmm) tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	if (!tlmm) { snprintf(out, size, "[usb] AUDIO: TLMM not mapped\r\n"); return 0; }
 	if (!strcmp(args, "amps")) { amps_probe(out, size); return 0; }
-	snprintf(out, size, "[usb] AUDIO: stages: amps (read the two AW88261 over bit-banged I2C)\r\n");
+	if (!strcmp(args, "adsp") || !strcmp(args, "adsp2")) {   /* boot the audio DSP from modem_a's adsp(2).mdt and bring its GLINK up (once per boot) */
+		if (!strcmp(args, "adsp2")) boston_adsp_firmware("adsp2");
+		const int rc = boston_adsp_start(2);
+		if (!rc) {
+			sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &pmic_client, (void *)(uintptr_t)0);
+			sheng_adsp_channel("PMIC_LOGS_ADSP_APPS", 2048, 4, 0, &pmic_client, (void *)(uintptr_t)1);
+		}
+		if (rc) snprintf(out, size, "[usb] AUDIO adsp: not started (%d)\r\n", rc);
+		else snprintf(out, size, "[usb] AUDIO adsp: started; `audio` shows the stage\r\n");
+		return 0;
+	}
+	if (!*args) { adsp_status(out, size); return 0; }
+	snprintf(out, size, "[usb] AUDIO: stages: amps (read the two AW88261), adsp (boot the audio DSP); `audio` = DSP status\r\n");
 	return 0;
 }
 

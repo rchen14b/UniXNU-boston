@@ -68,6 +68,8 @@ extern "C" char ruan_bl_mirror_status[96] __attribute__((weak_import));
 extern "C" int boston_backlight_command(const char *args, char *out, size_t size) __attribute__((weak_import));   // BostonBacklight.cpp
 extern "C" int boston_survey_command(const char *args, char *out, size_t size) __attribute__((weak_import));      // BostonSurvey.c
 extern "C" int boston_audio_command(const char *args, char *out, size_t size) __attribute__((weak_import));       // BostonAudio.c
+extern "C" int boston_wifi_command(const char *args, char *out, size_t size) __attribute__((weak_import));        // BostonWifiWpss.cpp
+extern "C" unsigned boston_wifi_log(unsigned i, char *out, unsigned len) __attribute__((weak_import));         // BostonWifiWpss.cpp
 extern "C" volatile uint32_t ruan_touch_multi __attribute__((weak_import));   // RuanInput.c / novatek: multi-finger reports
 extern "C" volatile uint32_t ruan_touch_maxfingers __attribute__((weak_import));
 extern "C" volatile uint32_t ruan_touch_lastmulti[4] __attribute__((weak_import));
@@ -624,6 +626,14 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         s.reply.writeStr("[usb] PONG ruan\r\n");
     } else if (strEq(raw, "features") || strEq(raw, "help")) {
         s.reply.writeStr("FEATURES: ping status bootargs display usb touch battery wifi wifi.log bt bt.log video video.log audio replay screen.snapshot screen.start screen.stop screen.configure reboot.status reboot reboot.fastboot ls cat dmesg gpu\r\n");
+    } else if (&boston_wifi_command && (strEq(raw, "wifi") || strStarts(raw, "wifi ") || strEq(raw, "wlan") || strStarts(raw, "wlan "))) {
+        buf[0] = 0;                                   // (a generated stub would write nothing)
+        boston_wifi_command(raw + 4, buf, sizeof(buf));
+        s.reply.writeStr(buf[0] ? buf : "[usb] WIFI: not linked\r\n");
+    } else if (&boston_wifi_log && strEq(raw, "wifi.log")) {
+        unsigned i = 0;
+        for (; boston_wifi_log(i, buf, sizeof(buf)); ++i) s.reply.writeStr(buf);
+        if (!i) s.reply.writeStr("[usb] WIFI.LOG: not linked\r\n");
     } else if (strEq(raw, "wifi") || strEq(raw, "wlan")) {
         if (&ruan_wifi_status_str && ruan_wifi_status_str) {
             snprintf(buf, sizeof(buf), "[usb] WIFI: %s\r\n", ruan_wifi_status_str());
