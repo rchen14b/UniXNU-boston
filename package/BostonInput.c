@@ -40,6 +40,7 @@ void boston_backlight_init(void);
 void boston_survey_init(void);
 void boston_audio_init(void);
 void boston_wifi_init(void);
+void boston_bt_init(void);
 
 void
 loader_log_putc(char c)
@@ -157,6 +158,7 @@ boston_input_init(void)
 	boston_survey_init();           /* package/BostonSurvey.c: read-only SMEM/cmd-db/pin survey (USB `survey`; boston-survey=1: at boot) */
 	boston_audio_init();            /* package/BostonAudio.c: the speaker path, USB `audio <stage>` (nothing at boot) */
 	boston_wifi_init();             /* package/BostonWifiWpss.cpp: the Wi-Fi processor (WPSS), USB `wifi`; boston-wifi=N (default 0: nothing) */
+	boston_bt_init();               /* package/BostonBluetooth.cpp: WCN399x stages, USB `bt <stage>` (boston-bt=N: stage N at boot; default none) */
 	// The Adreno 710 at boot (package/RuanGpuPower.c): ruan-gpu=18 (built-in default) brings up the GPU, leaves secure mode through the
 	// zap shader and publishes the driver, on a thread once init exists, so Metal clients find it ready.
 	extern void ruan_gpu_survey(void) __attribute__((weak_import));

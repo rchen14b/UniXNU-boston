@@ -70,6 +70,8 @@ extern "C" int boston_survey_command(const char *args, char *out, size_t size) _
 extern "C" int boston_audio_command(const char *args, char *out, size_t size) __attribute__((weak_import));       // BostonAudio.c
 extern "C" int boston_wifi_command(const char *args, char *out, size_t size) __attribute__((weak_import));        // BostonWifiWpss.cpp
 extern "C" unsigned boston_wifi_log(unsigned i, char *out, unsigned len) __attribute__((weak_import));         // BostonWifiWpss.cpp
+extern "C" int boston_bt_command(const char *args, char *out, size_t size) __attribute__((weak_import));          // BostonBluetooth.cpp
+extern "C" unsigned boston_bt_log(unsigned i, char *out, unsigned len) __attribute__((weak_import));           // BostonBluetooth.cpp
 extern "C" volatile uint32_t ruan_touch_multi __attribute__((weak_import));   // RuanInput.c / novatek: multi-finger reports
 extern "C" volatile uint32_t ruan_touch_maxfingers __attribute__((weak_import));
 extern "C" volatile uint32_t ruan_touch_lastmulti[4] __attribute__((weak_import));
@@ -646,13 +648,15 @@ static void handleCommand(TerminalSession &s, const char *raw) {
         unsigned i = 0;
         for (; &ruan_wifi_log && ruan_wifi_log(i, buf, sizeof(buf)); ++i) s.reply.writeStr(buf);
         if (!i) s.reply.writeStr("[usb] WIFI.LOG: not linked\r\n");
-    } else if (strEq(raw, "bt") || strEq(raw, "bluetooth")) {
-        snprintf(buf, sizeof(buf), "[usb] BT: %s\r\n", &ruan_bt_status_str ? ruan_bt_status_str() : "driver not linked");
-        s.reply.writeStr(buf);
-    } else if (strEq(raw, "bt.log")) {
-        unsigned i = 0;   // the last 32 lines: survey, DMA slot, power results, controller log
-        for (; &ruan_bt_log && ruan_bt_log(i, buf, sizeof(buf)); ++i) s.reply.writeStr(buf);
+    } else if (strEq(raw, "bt.log") || strEq(raw, "bluetooth.log")) {
+        // boston: package/BostonBluetooth.cpp's last lines
+        unsigned i = 0;
+        for (; &boston_bt_log && boston_bt_log(i, buf, sizeof(buf)); ++i) s.reply.writeStr(buf);
         if (!i) s.reply.writeStr("[usb] BT.LOG: empty or not linked\r\n");
+    } else if (strEq(raw, "bt") || strStarts(raw, "bt ") || strEq(raw, "bluetooth") || strStarts(raw, "bluetooth ")) {
+        // boston: package/BostonBluetooth.cpp: `bt survey|clocks|version|off`, `bt` = status
+        if (&boston_bt_command) { boston_bt_command(raw + (raw[1] == 't' ? 2 : 9), buf, sizeof(buf)); s.reply.writeStr(buf); }
+        else s.reply.writeStr("[usb] BT: not built\r\n");
     } else if (strEq(raw, "video") || strEq(raw, "vpu")) {
         snprintf(buf, sizeof(buf), "[usb] VIDEO: %s\r\n", &ruan_video_status_str ? ruan_video_status_str() : "driver not linked");
         s.reply.writeStr(buf);

@@ -243,8 +243,8 @@ boston_audio_command(const char *args, char *out, size_t size)
 	if (!tlmm) tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 	if (!tlmm) { snprintf(out, size, "[usb] AUDIO: TLMM not mapped\r\n"); return 0; }
 	if (!strcmp(args, "amps")) { amps_probe(out, size); return 0; }
-	if (!strcmp(args, "adsp") || !strcmp(args, "adsp2")) {   /* boot the audio DSP from modem_a's adsp(2).mdt and bring its GLINK up (once per boot) */
-		if (!strcmp(args, "adsp2")) boston_adsp_firmware("adsp2");
+	if (!strcmp(args, "adsp")) {   /* boot the audio DSP from modem_a's adsp.mdt and bring its GLINK up (once per boot). Never adsp2:
+	                                  * that variant (netrani.adsp2) froze the phone and killed its USB on 2026-12-14 */
 		const int rc = boston_adsp_start(2);
 		if (!rc) {
 			sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &pmic_client, (void *)(uintptr_t)0);

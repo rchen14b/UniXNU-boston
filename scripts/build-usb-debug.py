@@ -151,6 +151,10 @@ adsp_objs += [compile_c(SOURCE.parent / f'{n}.c', OUT / f'{n}.o', HAKIOS_C + ['-
 # port's RuanWifiWpss.cpp + asteroids WpssProbe.cpp). Uses the Qcom*/AdspFirmware objects of adsp_objs and QcomSmem (smem_obj).
 wifi_objs = [compile_cxx(SOURCE.parent / 'BostonWifiWpss.cpp', OUT / 'BostonWifiWpss.o'),
              compile_cxx(SOURCE.parent / 'BostonWpssProbe.cpp', OUT / 'BostonWpssProbe.o')]
+# boston: Bluetooth stages 1-3 (WCN399x on QUP1 SE5): survey, clocks + GENI loopback, rails + pulses + EDL version (USB `bt <stage>`)
+bt_objs = [compile_cxx(SOURCE.parent / 'BostonBluetooth.cpp', OUT / 'BostonBluetooth.o'),
+           compile_c(SOURCE.parent / 'BostonGeniUart.c', OUT / 'BostonGeniUart.o', HAKIOS_C + ['-Wno-sign-conversion']),
+           compile_c(SOURCE.parent / 'BostonRpmhVote.c', OUT / 'BostonRpmhVote.o', HAKIOS_C + ['-Wno-sign-conversion'])]
 # boston: the Adreno 710 power-up (the ruan port's package/RuanGpuPower.c + AdrenoHfi.c, stages gpu 1..16 of the USB `gpu`
 # command). It embeds the GMU and SQE firmware from .cache/gpu-fw/RuanBuiltinFw.h (scripts/make-gpu-fw-header.py, vendor
 # firmware, never in git); without that header the GPU objects are left out and `gpu` answers "not built".
@@ -169,7 +173,7 @@ else:
 # The weak stubs come last: the archive is linked without -force_load, so a member is pulled in only for a symbol nothing else
 # defines yet. A stub for a name that a real object here defines (RuanGpuPower.o's ruan_gpu_run, ...) would win that race and
 # the real object would never be linked, so those names get no stub.
-real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, backlight_obj, smem_obj, survey_obj, audio_obj, *adsp_objs, *wifi_objs, *gpu_objs]
+real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, backlight_obj, smem_obj, survey_obj, audio_obj, *adsp_objs, *wifi_objs, *bt_objs, *gpu_objs]
 defined = set()
 for o in real_objs:
     listing = subprocess.run(['xcrun', 'nm', '-g', '-U', str(o)], capture_output=True, text=True, check=True).stdout
@@ -187,6 +191,6 @@ print(f'weak stubs: {len(names_func)} functions, {len(names_data)} data symbols 
 archive = OUT / 'libUsbDebug.a'
 archive.unlink(missing_ok=True)
 subprocess.run([shutil.which('llvm-ar') or 'ar', 'rcs', str(archive), str(obj), str(stub_obj), str(buttons_obj), str(input_obj),
-                str(touch_obj), str(battery_obj), str(power_source_obj), str(backlight_obj), str(smem_obj), str(survey_obj), str(audio_obj), *map(str, adsp_objs), *map(str, wifi_objs), *map(str, gpu_objs)],
+                str(touch_obj), str(battery_obj), str(power_source_obj), str(backlight_obj), str(smem_obj), str(survey_obj), str(audio_obj), *map(str, adsp_objs), *map(str, wifi_objs), *map(str, bt_objs), *map(str, gpu_objs)],
                check=True)
 print(f'PASS: {archive.relative_to(ROOT)} ({archive.stat().st_size} bytes)')
