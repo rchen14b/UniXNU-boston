@@ -1,0 +1,62 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -303,11 +303,15 @@
+     bool fenceCaptured=false,fenceSlow=false;
+     IOTimerEventSource *fenceTimer=nullptr;
+     bool directOn=false,directBoot=true;
+-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    unsigned directRetries=0;
++    // boston (after ruan's gopfb-zzzz-ruan-dpu.patch, the same SM7435 DPU 0x80030000): the boot scanout is VIG0 alone (dpu probe 2026-12-14:
++    // pipes_active 0x10000, VIG0 SRC0 0xb8000000 stride 0x10e0 = 1080x4), so one pipe, flush bit 0x1, and boston's boot stride.
++    static constexpr uint32_t kVig[1]={0x4000},kCtlFlush=0x15018,kCtlFlushMask=0x1,kBootIova=0xb8000000U,kBootStride=0x10e0;
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+-        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
++        // 0xdead000n (the bank was refused) also has bit 31 set: only 0x8000<bank> means the display bank translates (ruan).
++        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || (native_ufs_dpu_state&0xffff0000U)!=0x80000000U || !primary)return;
++        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x83000);   // mdp_phys ends at 0xae84000 (boston.dts: 0xae00000 0x84000)
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+@@ -338,7 +342,7 @@
+         shownStride=stride;
+         for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+         __asm__ volatile("dsb sy" ::: "memory");
+-        mdp[kCtlFlush/4]=0x3;
++        mdp[kCtlFlush/4]=kCtlFlushMask;
+         __asm__ volatile("dsb sy" ::: "memory");
+     }
+     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+@@ -405,6 +409,13 @@
+         }
+         if(!fenceSince) {fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);}
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);
++        // ruan (gopfb-zzzzzz-ruan-direct-retry.patch): the target is every fence handed out, so one job that never retires held each flip
++        // until the family cancelled the swap. Flip anyway after fb-fence-cap-ms (boston default 100, as the copy's fb-copy-fence-ms).
++        if(directOn) {
++            static uint32_t capMs=0;
++            if(!capMs){capMs=100;PE_parse_boot_argn("fb-fence-cap-ms",&capMs,sizeof(capMs));if(!capMs)capMs=100;}
++            if(ns>=uint64_t(capMs)*1000000ull){native_legacy_direct[13]=native_legacy_direct[13]+1;fenceFor=nullptr;return true;}
++        }
+         if(ns>=250000000ull && !fenceSlow) {
+             gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),2,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
+             native_legacy_direct[12]=native_legacy_direct[12]+1;
+@@ -456,7 +467,7 @@
+         if(!latchRequest)return;
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
+         gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
+-        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
++        if((mdp[kCtlFlush/4]&kCtlFlushMask) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
+         if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
+         const uint32_t us=uint32_t(ns/1000);
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+@@ -740,6 +751,8 @@
+             }
+         }
+         if(lowScale!=1 && half){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
++        // ruan: the display bank may be enabled after this display started; try again on the first frames.
++        if(!directOn && directRetries<600){directRetries++;startDirect();}
+         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+         bool fenced=false;
+         if(directOn && lowScale==1 && !half && !gpuBypass && !latchRequest) {

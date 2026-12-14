@@ -243,7 +243,7 @@ archives = [
   "build-software-aes-bindings-20H392.py",
   "build-mockfs-fixture.py",
   "build-libpthread-kernel.py",
-  # The iOS root on UFS: ShengUfs (drivers/ShengUfs + patches/drivers/ShengUfs-dizi.patch + ShengUfs-boston-lun.patch) and the
+  # The iOS root on UFS: ShengUfs (drivers/ShengUfs + patches/drivers/ShengUfs-dizi.patch + ShengUfs-boston-lun.patch + ShengUfs-boston-dpu.patch) and the
   # Data seed disk, both bound to the 20H392 IOStorageFamily's IOBlockStorageDevice (scripts/bind-ufs-20H392.py).
   "component:ShengUfs",
   "component:RamBlock",
