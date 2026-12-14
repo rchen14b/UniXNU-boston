@@ -33,7 +33,8 @@ extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t siz
 extern "C" void ml_io_unmap(vm_offset_t addr, vm_size_t size);
 // UniXNU ArmCpu 5f37026 (#299) weak-imports this platform-sleep hook, which xnu-10063 lacks; nothing calls it here, so
 // platform-sleep=1 stays a no-op on ruan. Defined in this force-loaded archive so the kernel links.
-extern "C" void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
+// boston (xnu-8796): the kernel already defines it, so this copy is weak.
+extern "C" __attribute__((weak)) void (*arm64_platform_sleep_hook)(boolean_t) = nullptr;
 static int ruanDramRead32(uint64_t pa, uint32_t *value)
 {
 	const vm_offset_t va = ml_io_map_unmappable(vm_offset_t(pa & ~uint64_t(0xfff)), 0x1000, 0x7 /* VM_WIMG_IO */);
@@ -317,7 +318,9 @@ void zapExit()
 	// The metadata page. gpu-zap 2/3: one kernel page (above 4 GiB: ruan's RAM all is). gpu-zap 4/5/6: the first page of ramoops
 	// dmesg record 0 (0x80D00000, reserved HLOS memory below 4 GiB, BootProgress.c writes only the console zone after it), since
 	// Linux's qcom_scm takes the metadata from dma_alloc_coherent with the default 32-bit mask. Kept for good.
-	const bool low = zapMode >= 4;
+	// boston: gpu-zap=11 = a kernel page for the metadata (as 2/3) with the segments written first (as 9). 0x80D00000 is ruan's
+	// ramoops page, not boston's: there init_image answered ffcfffbb (2026-12-13).
+	const bool low = zapMode >= 4 && zapMode != 11;
 	uint64_t metaPa = 0;
 	if (low) {
 		IODeviceMemory *page = IODeviceMemory::withRange(0x80D00000ull, 0x1000);
@@ -349,7 +352,7 @@ void zapExit()
 	zapLine(s);
 	// gpu-zap=7 (rbu61e) put an SHM bridge around the metadata page: create st 0, then init_image st ffcffff6. Removed (not needed).
 	// gpu-zap 9/10 (rbu62b/c): the load segments go into the region before init_image (TZ may lock it from mem_setup on).
-	if (zapMode == 9 || zapMode == 10) {zapLine("zap: segments first (gpu-zap=9/10)"); if (placeSegments(zapMode == 10, false)) return;}
+	if (zapMode == 9 || zapMode == 10 || zapMode == 11) {zapLine("zap: segments first (gpu-zap=9/10/11)"); if (placeSegments(zapMode == 10, false)) return;}
 	z[0] = 3;
 	q = scmCall("init_image", GPB_SCM_SVC_PIL, GPB_SCM_PAS_INIT_IMAGE, GPB_SCM_ARGS_INIT_IMAGE, RuanZapPas, metaPa, 0);
 	z[5] = q.status; z[6] = q.value;
@@ -360,7 +363,7 @@ void zapExit()
 	if (q.status || q.value) return;
 	if (zapMode == 6) {zapLine("zap: stop after mem_setup, no segment writes (gpu-zap=6)"); return;}
 	if (zapMode == 8) {(void)placeSegments(false, true); zapLine("zap: stop after the first word (gpu-zap=8)"); return;}
-	if (zapMode != 9 && zapMode != 10 && placeSegments(false, false)) return;
+	if (zapMode != 9 && zapMode != 10 && zapMode != 11 && placeSegments(false, false)) return;
 	q = scmCall("auth_and_reset", GPB_SCM_SVC_PIL, GPB_SCM_PAS_AUTH_AND_RESET, GPB_SCM_ARGS_1, RuanZapPas, 0, 0);
 	z[9] = q.status; z[10] = q.value;
 	if (q.status || q.value) return;
@@ -571,6 +574,24 @@ extern "C" void ruan_smmu_tlb_note(unsigned mode, unsigned map, int status, unsi
 	boot_progress_stage(s);
 }
 
+// boston: the USB link's `gpu 20+N` runs the zap again with gpu-zap=N, after gpu 18 (the boot args are full, so the mode cannot be
+// chosen at boot). Only while the secure exit has not passed. row gets the SCM statuses: init_image, mem_setup, auth_and_reset.
+extern "C" int ruan_adreno_zap_retry(unsigned mode, char *row, size_t row_bytes)
+{
+	if (!row || !row_bytes) return -1;
+	if (!cpDone) {snprintf(row, row_bytes, "zap retry: no CP yet (gpu 18 first)"); return -1;}
+	if (z[0] == 4) {snprintf(row, row_bytes, "zap retry: secure exit already passed"); return 0;}
+	if (mode < 1 || mode > 11 || mode == 7) {snprintf(row, row_bytes, "zap retry: mode 1..11, not 7"); return -1;}
+	for (auto &v : z) v = 0;
+	zapMode = mode;
+	zapExit();
+	snprintf(row, row_bytes, "zap retry m%u: z0 %llu avail %llx/%llx supp %llx/%llx init %llx/%llx mem %llx/%llx auth %llx/%llx",
+	         mode, (unsigned long long)z[0], (unsigned long long)z[1], (unsigned long long)z[2], (unsigned long long)z[3],
+	         (unsigned long long)z[4], (unsigned long long)z[5], (unsigned long long)z[6], (unsigned long long)z[7],
+	         (unsigned long long)z[8], (unsigned long long)z[9], (unsigned long long)z[10]);
+	return z[0] == 4 ? 0 : -2;
+}
+
 extern "C" int ruan_adreno_glue_run(unsigned stage, const struct ruan_adreno_glue_io *io, char *row, size_t row_bytes)
 {
 	if (!io || !io->gpu_rd || !io->gpu_wr || !io->smmu_rd || !io->smmu_wr || !row || (stage != 1 && stage != 2)) return -1;
@@ -578,9 +599,10 @@ extern "C" int ruan_adreno_glue_run(unsigned stage, const struct ruan_adreno_glu
 	if (!r[0]) contextAndCp();       // one attempt per boot: the context and the CP cannot be brought up twice
 	if (stage == 2 && cpDone && !published && r[0] != 9 && !z[0]) {
 		// Default 9 since rbu62b (segments before init_image; the secure exit passes and Turnip's smoke test with it); gpu-zap=0 skips it.
-		unsigned zap = 9;
+		// boston: default 11 (9 with the metadata in a kernel page; 9's low page is ruan-specific).
+		unsigned zap = 11;
 		PE_parse_boot_argn("gpu-zap", &zap, sizeof zap);
-		if (zap >= 1 && zap <= 10 && zap != 7) {zapMode = zap; zapExit();}
+		if (zap >= 1 && zap <= 11 && zap != 7) {zapMode = zap; zapExit();}
 	}
 	if (stage == 2 && cpDone && !published && r[0] != 9) publish();
 	char s[200];

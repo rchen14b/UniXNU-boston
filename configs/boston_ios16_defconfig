@@ -18,4 +18,4 @@ CONFIG_XNU_NATIVE_UFS=y
 CONFIG_XNU_NATIVE_RAM_BLOCK=y
 # The AppleKeyStore stand-in (scripts/build-keystore-probe.py, started by patches/xnu-8796/v26-keystore-probe.patch) and the USB
 # debug terminal (scripts/build-usb-debug.py, started by patches/xnu-8796/8796-boston-usb-debug.patch).
-CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/keystore-probe/libKeyStoreProbe.a {tree}/build/usb-debug/libUsbDebug.a"
+CONFIG_XNU_EXTRA_LD_ARCHIVES="{tree}/build/keystore-probe/libKeyStoreProbe.a {tree}/build/usb-debug/libUsbDebug.a -Wl,-force_load,{tree}/build/ruan-adreno/libRuanAdreno.a"

@@ -259,6 +259,10 @@ archives = [
   "build-gop-legacy-display-20H392.py",
   # The live USB CDC-ACM debug terminal (package/UsbDebugCdc.cpp), started at bsd_init with ruan-usbdbg=1.
   "build-usb-debug.py",
+  # The Adreno 710 kernel driver (the ruan port's gpu 17/18): UniXNU's Adreno740 driver + ArmSmmu4K/AdrenoPM4 kits with
+  # patches/adreno/ and package/RuanAdrenoGlue.cpp (zap secure exit, GPU context on bank 2, native_adreno_publish), on top of
+  # RuanGpuPower.c's power-up; force-loaded through CONFIG_XNU_EXTRA_LD_ARCHIVES (boston_ios16_defconfig).
+  "build-ruan-adreno.py",
 ]
 
 [os_overrides."ios-16.7.16-20H392".kernel.prelink]

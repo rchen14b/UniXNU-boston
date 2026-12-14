@@ -320,7 +320,7 @@ static bool usbGpuCommand(TerminalSession &s, const char *raw, char *buf, size_t
                     s.reply.writeStr(buf);
                 }
         }
-    } else if ((mode < 1u || mode > 18u) && mode != 99u) {
+    } else if ((mode < 1u || mode > 18u) && mode != 99u && (mode < 20u || mode > 31u)) {
         s.reply.writeStr("GPU: gpu 1..7 (S1/S2 GMU/clocks/SMMU), "
                          "8 (+GX on via OOB GPU_SET), "
                          "9 (+A710 HW init & stream-0 SMMU), "
@@ -332,7 +332,7 @@ static bool usbGpuCommand(TerminalSession &s, const char *raw, char *buf, size_t
                          "15 (+CP_MEMCPY m2m blit), "
                          "16 (+CP_MEMCPY GOP FB DMA blit), "
                          "17 (boot-arg ruan-adreno=1: GX + hw_init, NativeAdreno context bank 2, CP init, fenced CP_MEM_WRITE), "
-                         "18 (17 + native_adreno_publish), off\r\n");
+                         "18 (17 + native_adreno_publish), 20+N (boston: the zap again with gpu-zap=N), off\r\n");
     } else if (gGpuPending) {
         s.reply.writeStr("GPU: a run is already queued\r\n");
     } else {

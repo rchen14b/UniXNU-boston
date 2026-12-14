@@ -14,3 +14,10 @@ __attribute__((weak)) int ruan_adreno_glue_run(unsigned stage, const struct ruan
 	if (row && row_bytes) strlcpy(row, "glue not built on boston", row_bytes);
 	return -1;
 }
+
+__attribute__((weak)) int ruan_adreno_zap_retry(unsigned mode, char *row, size_t row_bytes)
+{
+	(void)mode;
+	if (row && row_bytes) strlcpy(row, "zap retry: glue not built", row_bytes);
+	return -1;
+}

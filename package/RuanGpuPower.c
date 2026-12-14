@@ -2026,6 +2026,7 @@ static void s5_fb_dma_blit(struct ruan_gpu_s5_fb *sfb, struct ruan_gpu_s5_m2m *m
 // native_adreno_publish. Weak: a kernel without libRuanAdreno.a says "nolink".
 extern int ruan_adreno_glue_run(unsigned stage, const struct ruan_adreno_glue_io *io, char *row, size_t row_bytes)
     __attribute__((weak_import));
+extern int ruan_adreno_zap_retry(unsigned mode, char *row, size_t row_bytes);   // RuanAdrenoGlue.cpp, or BostonGpuStubs.c's stand-in
 /* ruan-gpu-dcvs=1: GPU governor + tsens thermal cap (docs/research/opt/governors.md). Needs ruan-gpu-perf=1 (perf_level != 0) and
  * gpu 16/17/18, the modes that keep the windows mapped. Every ~16 ms: busy share from GMU power counter 0 (KGSL gen7_start: AO
  * CX_BUSY_MASK 0x23b0e = 0xff000000, SELECT_0 0x1f841 low byte 0x20, ENABLE 0x1f840 = 1; XOCLK_0_L/H 0x1f844/5 count 19.2 MHz
@@ -2187,7 +2188,9 @@ static int s3_glue(unsigned mode, struct ruan_gpu_s3_gx *gx, struct ruan_gpu_s3_
 {
 	unsigned on = 0;
 	glue_row[0] = 0;
-	if (!PE_parse_boot_argn("ruan-adreno", &on, sizeof on) || on != 1) {strlcpy(glue_row, "glue off (boot-arg ruan-adreno=1)", sizeof glue_row); return -1;}
+	// boston: on unless ruan-adreno=0 (its boot args are full; ruan and dizi needed ruan-adreno=1)
+	on = 1; PE_parse_boot_argn("ruan-adreno", &on, sizeof on);
+	if (on != 1) {strlcpy(glue_row, "glue off (boot-arg ruan-adreno=0)", sizeof glue_row); return -1;}
 	if (!ruan_adreno_glue_run) {strlcpy(glue_row, "glue nolink", sizeof glue_row); return -1;}
 	// One owner of bank 2 per boot: ruan's stream 0 (gpu 9..16) leaves it enabled and is never torn down (Gunyah).
 	if (stream0_owner == 1) {strlcpy(glue_row, "glue: bank 2 is ruan's stream 0 (gpu 9..16 ran), reboot", sizeof glue_row); return -1;}
@@ -2218,6 +2221,15 @@ ruan_gpu_run(unsigned mode, int (*trace)(void *, const char *), void *ctx)
 {
 	dcvs_stop_join();
 	trace_fn = trace, trace_ctx = ctx;
+	if (mode >= 20 && mode <= 31) {   // boston: gpu 20+N = the zap again with gpu-zap=N (RuanAdrenoGlue.cpp ruan_adreno_zap_retry)
+		char row[200];
+		const int rc = va[GPB_WIN_GPU] ? ruan_adreno_zap_retry(mode - 20u, row, sizeof row) : -1;
+		if (!va[GPB_WIN_GPU]) strlcpy(row, "gpu zap: no GPU windows (run gpu 18 first)", sizeof row);
+		result_line(row);
+		strlcpy(ruan_gpu_short, rc == 0 ? "gpu zap ok" : "gpu zap fail", sizeof ruan_gpu_short);
+		trace_fn = NULL;
+		return rc;
+	}
 	if (!mode || (mode > 18 && mode != RUAN_GPU_OFF)) {
 		snprintf(ruan_gpu_short, sizeof(ruan_gpu_short), "gpu m%u?", mode);
 		result_line("gpu: mode is 1..18 or off, nothing done");

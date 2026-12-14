@@ -24,10 +24,16 @@ OUT = ROOT / 'build/ruan-adreno'
 SRC = OUT / 'src'
 RECORDS = ROOT / 'build/xnu/ios-obj/DEVELOPMENT_ARM64_BCM2837'
 
+# boston: the iOS 16 board does not stage Adreno740/ArmSmmu4K/AdrenoPM4 into the tree (an included kernel component must also
+# be built as its own archive, which would link the driver twice), so they come from the core checkout behind the tree's
+# components.toml link.
+CORE = Path(os.path.realpath(ROOT / 'components.toml')).parent if (ROOT / 'components.toml').exists() else ROOT
+def source_root(relative):
+    return ROOT if (ROOT / relative).is_dir() else CORE
 shutil.rmtree(SRC, ignore_errors=True)
 for relative in ('kits/ArmSmmu4K', 'drivers/Adreno740'):
     (SRC / relative).mkdir(parents=True)
-    for path in (ROOT / relative).iterdir():
+    for path in (source_root(relative) / relative).iterdir():
         if path.is_file() and path.suffix in ('.c', '.cpp', '.h', '.inc'):
             shutil.copyfile(path, SRC / relative / path.name)
 for patch in sorted((DEVICE / 'patches/adreno').glob('*.patch')):
@@ -37,7 +43,8 @@ kit = SRC / 'kits/ArmSmmu4K'
 driver = SRC / 'drivers/Adreno740'
 SKIP = {'NativeAdrenoService.cpp', 'NativeAdrenoAccelerator.cpp', 'NativeAdrenoClient.cpp', 'NativeAdrenoGmuConfig.cpp',
         'NativeAdrenoGmuPlatform.cpp', 'NativeAdrenoKernelTime.cpp'}
-sources = sorted(kit.glob('ArmSmmu4K*.c')) + [ROOT / 'kits/AdrenoPM4/AdrenoPM4.c']
+PM4 = source_root('kits/AdrenoPM4') / 'kits/AdrenoPM4'
+sources = sorted(kit.glob('ArmSmmu4K*.c')) + [PM4 / 'AdrenoPM4.c']
 sources += sorted(p for p in driver.glob('NativeAdreno*.cpp') if p.name not in SKIP)
 sources += [DEVICE / 'package/RuanAdrenoGlue.cpp']
 
@@ -70,7 +77,7 @@ for source in sources:
         elif not value.startswith('-W') and value not in ('-MD', '-MP'):
             command.append(value)
         i += 1
-    command += ['-I', str(OUT), '-I', str(kit), '-I', str(driver), '-I', str(ROOT / 'kits/AdrenoPM4'), '-I', str(DEVICE / 'package'),
+    command += ['-I', str(OUT), '-I', str(kit), '-I', str(driver), '-I', str(PM4), '-I', str(DEVICE / 'package'),
                 '-I', str(DEVICE / '.cache/gpu-fw'),   # RuanBuiltinFw.h (scripts/make-gpu-fw-header.py)
                 '-I', str(ROOT / '.cache/xnu-work/osfmk'),
                 '-DNATIVE_GPU_BUILD_ID=0x' + build_id + 'ULL',
