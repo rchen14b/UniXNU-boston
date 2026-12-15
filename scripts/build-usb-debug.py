@@ -194,10 +194,19 @@ else:
     print('wifi: no .cache/wifi-fw/firmware-5.bin: the module reads /private/var/firmware/ath10k/WCN3990/hw1.0/firmware-5.bin')
 (OUT / 'BostonWlanFirmware.h').write_text(fw5_header)
 wifi_objs.append(compile_cxx(SOURCE.parent / 'BostonWifiModule.cpp', OUT / 'BostonWifiModule.o', ('-I', str(WIFI_MODULE / 'include'))))
+# boston: the speaker path's M3 (USB `audio gpr|tone|stop|path`, package/BostonAudioReach.c): the GPR client on adsp_apps
+# (BostonGpr.c), the AudioReach packets (ShengGpr.c, ShengAudioReach.c), the AW88261 sequences (BostonAw88261.c). The amplifiers'
+# Music profile is .cache/boston-audio/BostonAwProfile.h (scripts/prepare-boston-aw88261.py from the phone's aw882xx_acf.bin, never
+# in git); without it everything builds and `audio tone` refuses.
+AUDIO_PROFILE = DEVICE / '.cache/boston-audio'
+audio_objs = [compile_c(SOURCE.parent / f'{n}.c', OUT / f'{n}.o', HAKIOS_C + ['-Wno-sign-conversion', '-I', str(AUDIO_PROFILE)])
+              for n in ('BostonGpr', 'ShengGpr', 'ShengAudioReach', 'BostonAw88261', 'BostonAudioReach')]
+print('audio: Music profile ' + ('built in' if (AUDIO_PROFILE / 'BostonAwProfile.h').is_file() else
+                                 'missing (scripts/prepare-boston-aw88261.py): `audio tone` refuses'))
 # The weak stubs come last: the archive is linked without -force_load, so a member is pulled in only for a symbol nothing else
 # defines yet. A stub for a name that a real object here defines (RuanGpuPower.o's ruan_gpu_run, ...) would win that race and
 # the real object would never be linked, so those names get no stub.
-real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, backlight_obj, smem_obj, survey_obj, audio_obj, *adsp_objs, *wifi_objs, *bt_objs, *gpu_objs]
+real_objs = [obj, buttons_obj, input_obj, touch_obj, battery_obj, power_source_obj, backlight_obj, smem_obj, survey_obj, audio_obj, *adsp_objs, *wifi_objs, *bt_objs, *gpu_objs, *audio_objs]
 defined = set()
 for o in real_objs:
     listing = subprocess.run(['xcrun', 'nm', '-g', '-U', str(o)], capture_output=True, text=True, check=True).stdout
@@ -215,6 +224,6 @@ print(f'weak stubs: {len(names_func)} functions, {len(names_data)} data symbols 
 archive = OUT / 'libUsbDebug.a'
 archive.unlink(missing_ok=True)
 subprocess.run([shutil.which('llvm-ar') or 'ar', 'rcs', str(archive), str(obj), str(stub_obj), str(buttons_obj), str(input_obj),
-                str(touch_obj), str(battery_obj), str(power_source_obj), str(backlight_obj), str(smem_obj), str(survey_obj), str(audio_obj), *map(str, adsp_objs), *map(str, wifi_objs), *map(str, bt_objs), *map(str, gpu_objs)],
+                str(touch_obj), str(battery_obj), str(power_source_obj), str(backlight_obj), str(smem_obj), str(survey_obj), str(audio_obj), *map(str, adsp_objs), *map(str, wifi_objs), *map(str, bt_objs), *map(str, gpu_objs), *map(str, audio_objs)],
                check=True)
 print(f'PASS: {archive.relative_to(ROOT)} ({archive.stat().st_size} bytes)')

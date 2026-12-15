@@ -78,5 +78,7 @@ void requestStop();          // asks the thread to stop the module (nw_wifi_stop
 bool running();              // the thread runs the module (from start until the stop is done)
 void statusLine(char *out, size_t size);
 unsigned logLine(unsigned i, char *out, unsigned len);   // the module's recent log lines, newest last; 0 when there is none
+int scan();                  // M4: asks the module for a scan of every network (queued; 0 or a negative errno)
+void scanLine(char *out, size_t size);   // the station's state and the networks heard so far, strongest first (as many as fit)
 }  // namespace boston_wlan
 #endif

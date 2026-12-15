@@ -1,9 +1,13 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The audio DSP's graph manager (APM) commands for the sheng speaker and microphone paths, as GPR packets. Two graphs per direction:
  * a device graph that owns the hardware endpoint and a stream graph that owns the shared memory endpoint; the stream graph's open
- * carries the connection into the device graph. Instance numbers follow the board topology (device subgraph 0x4005 for the secondary
- * MI2S speakers, 0x4007 for codec DMA TX3, stream subgraphs 0x4001 playback and 0x4003 capture). Each packet stays within one GLINK
- * intent (GPR_MAX_PACKET). Pure encoding: no I/O, no waits. */
+ * carries the connection into the device graph. Instance numbers follow the board topology (device subgraph 0x4005 for the speakers'
+ * MI2S, 0x4007 for codec DMA TX3, stream subgraphs 0x4001 playback and 0x4003 capture). Each packet stays within one GLINK intent
+ * (GPR_MAX_PACKET). Pure encoding: no I/O, no waits.
+ * From UniXNU-asteroids package/ShengAudioReach.h (filipnavara/UniXNU-asteroids 1913e0d, BSD-2-Clause-Patent; itself from UniXNU-sheng):
+ * the speaker interface and data lines are inputs and the playback converter takes the device format. Kept from the ruan port's copy:
+ * the codec DMA RX device graph. boston: the I2S port also names its LPAIF block (ArI2s.lpaif, last so that asteroids' two-field
+ * initializers keep LPAIF 0): boston's speaker port is MI2S-LPAIF_VA-RX-PRIMARY, {lpaif 3, intf 0, SD0}. */
 #ifndef SHENG_AUDIOREACH_H
 #define SHENG_AUDIOREACH_H
 #include <stdint.h>
@@ -53,16 +57,36 @@ extern "C" {
 
 typedef struct {
     uint32_t rate;           /* Hz */
-    uint16_t bits;           /* 16 */
+    uint16_t bits;           /* 16 or 32 */
     uint16_t channels;       /* 1 or 2 */
 } ArFormat;
+
+/* The speakers' I2S port: interface index (0 primary, 1 secondary, 2 tertiary, 3 quaternary MI2S), data line mask (bit 0 SD0, bit 1
+ * SD1, ...) and the LPAIF block the interface belongs to (AudioReach lpaif_type: 0 LPAIF, 1 LPAIF_RXTX, 2 LPAIF_WSA, 3 LPAIF_VA,
+ * 5 LPAIF_AUD). The SoC drives the bit clock and word select. */
+typedef struct {
+    uint32_t intf;
+    uint16_t lines;
+    uint32_t lpaif;
+} ArI2s;
+#define AR_I2S_PRIMARY 0u
+#define AR_I2S_SECONDARY 1u
+#define AR_I2S_SD0 1u
+#define AR_I2S_SD1 2u
+#define AR_LPAIF 0u
+#define AR_LPAIF_RXTX 1u
+#define AR_LPAIF_WSA 2u
+#define AR_LPAIF_VA 3u
+#define AR_LPAIF_AUD 5u
 
 /* Each builder writes one complete GPR packet into out (capacity bytes) and returns its size, or 0 when it does not fit.
  * port: the GPR port the answers come back to; token: echoed in the answer. */
 uint32_t ar_open_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* f: the format on the wire (the converter's output). */
+uint32_t ar_config_speaker_device(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArI2s *i2s);
 uint32_t ar_open_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token);
-uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
+/* f: the stream's format (the decoder's output); device: the speaker device's (the converter's output). */
+uint32_t ar_config_playback_stream(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f, const ArFormat *device);
 uint32_t ar_config_playback_shmem(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, const ArFormat *f);
 /* ruan: the speaker device graph is a codec DMA sink (LPAIF_RXTX RX-1 on parrot, PAL's CODEC_DMA-LPAIF_RXTX-RX-1), and the playback
  * stream links to whatever sink instance the device graph has. intf_index: AudioReach CODEC_RX0 = 1, RX1 = 2, ...; channel_mask: bit 0
@@ -95,8 +119,11 @@ uint32_t ar_read(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token,
 #define AR_OP_PRM_RELEASE_DONE 0x02001003u
 #define AR_CLK_TX_CORE_MCLK 0x30cu   /* PRM clock ids, not the device tree indices (57 was refused) */
 #define AR_CLK_VA_CORE_MCLK 0x307u
-#define AR_HW_MACRO 1u
-#define AR_HW_DCODEC 2u
+#define AR_CLK_PRI_MI2S_IBIT 0x100u  /* + 2 per LPAIF interface: secondary 0x102, tertiary 0x104, quaternary 0x106 */
+#define AR_CLK_SPEAKER_I2S_IBIT 0x108u  /* boston: the LPAIF_VA I2S (machine_dlkm's MI2S IBIT table, index 4 "LPAIF_VA") */
+#define AR_CLK_ATTR_COUPLE_NO 1u
+#define AR_HW_MACRO 1u               /* the LPASS core (Linux: lpass_core_hw_vote); the LPI pin controller takes it before any write */
+#define AR_HW_DCODEC 2u              /* the LPASS audio / digital codec block (lpass_audio_hw_vote) */
 uint32_t ar_prm_clock(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz);
 uint32_t ar_prm_clock_attr(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t clock_id, uint32_t hz, uint32_t attribute);
 uint32_t ar_prm_vote(uint8_t *out, uint32_t capacity, uint32_t port, uint32_t token, uint32_t block, int enable);

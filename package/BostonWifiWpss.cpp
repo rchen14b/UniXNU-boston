@@ -627,6 +627,15 @@ extern "C" int boston_wifi_command(const char *args, char *out, size_t size) {
         boston_wlan::statusLine(out, size);
         return 0;
     }
+    if (word(args, "scan")) {   // M4: one scan of every network; results with `wifi list` a few seconds later
+        const int rc = boston_wlan::scan();
+        endLine(out, size, snprintf(out, size, rc ? "[usb] WIFI: scan not started (%d)" : "[usb] WIFI: scan asked (%d); `wifi list` in a few seconds", rc));
+        return rc;
+    }
+    if (word(args, "list")) {
+        boston_wlan::scanLine(out, size);
+        return 0;
+    }
     if (word(args, "down")) {
         if (!boston_wlan::running()) {endLine(out, size, snprintf(out, size, "[usb] WIFI: the module is not running")); return -19;}
         boston_wlan::requestStop();

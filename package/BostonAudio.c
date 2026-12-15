@@ -4,13 +4,23 @@
  *
  * The speakers: two Awinic AW88261 smart amplifiers on QUP0 SE2's I2C bus (i2c@988000: SDA gpio24, SCL gpio25, external pull-ups,
  * shared with the camera PMICs), 7-bit addresses 0x34 (sound channel 1, the bottom speaker) and 0x35 (channel 0, the earpiece), no
- * reset line and no supplies of their own (live DT, Moto's aw882xx driver). The samples will come from the audio DSP over LPASS's
- * I2S (MI2S-LPAIF_VA-RX-PRIMARY, SD0 on LPI gpio8); see the plan in the commit that adds the next stages.
+ * reset line and no supplies of their own (live DT, Moto's aw882xx driver). The samples come from the audio DSP over LPASS's I2S
+ * (MI2S-LPAIF_VA-RX-PRIMARY, SD0 on LPI gpio8): BostonAudioReach.c.
  *
  *   audio amps   reads registers 0x00 (chip id, 0x2113), 0x01 (status), 0x04 (system control), 0x05 (volume) and 0x06 (I2S) of both
  *                amplifiers, bit-banging the bus on gpio24/25 (open drain: a line is pulled low by enabling the pin's output at 0,
  *                released by disabling it). Reads only (0x02 is never read: reading it clears the interrupt flags); both pins are put
  *                back as they were found. The boot firmware leaves them as plain inputs (function 0, no pull) reading high.
+ *   audio adsp   boots the audio DSP (BostonAdsp.cpp) and registers the GPR channel "adsp_apps" before its GLINK comes up (BostonGpr.c)
+ *   audio gpr    the GPR channel, the graph manager ready, a PRM ping (no hardware)            } BostonAudioReach.c, on its own thread;
+ *   audio tone [db] [both]   M3: the 750 Hz test tone on the bottom speaker (both: and the   } `audio path` shows the outcome, the
+ *                earpiece), at -30 dBFS or lower                                              } log has the detail ("boston audio:")
+ *   audio stop   stops a running stage, or releases whatever an earlier one left held, and powers both amplifiers down
+ *   audio path   the outcome of the last of those three
+ *
+ * The bus is used one transaction at a time under bus_lock (the console's `audio amps` and the audio thread's amplifier sequences);
+ * the pins are taken as GPIOs for each transaction and given back as found. A data line held low by an amplifier cut off mid-byte is
+ * clocked free (nine clocks and a stop) before a transaction, never a clock line held low.
  *
  * The register facts come from Moto's aw882xx driver and Linux's aw88261 codec driver (GPL: facts only, no code), and HakiOS's
  * speaker.c (oosexgang/hakios-xnu-kernel drivers/board/speaker.c, which drives the same pair of amplifiers on another phone).
@@ -21,9 +31,16 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <string.h>
+#include <IOKit/IOLib.h>
+#include "BostonGpr.h"
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern void IODelay(unsigned microseconds);
+/* BostonAudioReach.c */
+int boston_audio_busy(void);
+int boston_audio_gpr_start(void);
+int boston_audio_tone_start(unsigned db, int both);
+int boston_audio_stop(void);
+void boston_audio_path_status(char *out, size_t size);
 
 #define TLMM_PHYS   0x0f100000UL    /* GPIO n's registers at 0xf100000 + 0x1000 n */
 #define TLMM_SIZE   0x100000UL
@@ -34,6 +51,7 @@ extern void IODelay(unsigned microseconds);
 #define IO_OUT      2u
 
 static vm_offset_t tlmm;
+static IOLock *bus_lock;
 static uint32_t saved_cfg[2], saved_io[2];
 
 static volatile uint32_t *cfg_reg(unsigned pin) { return (volatile uint32_t *)(tlmm + 0x1000UL * pin); }
@@ -147,6 +165,69 @@ amp_read16(uint8_t addr, uint8_t reg)
 	return hi << 8 | lo;
 }
 
+/* Writes a 16-bit register (big endian); 0, or -1 bus stuck, -2 address NACK, -3 register or data NACK. */
+static int
+amp_write16(uint8_t addr, uint8_t reg, uint16_t value)
+{
+	int rc;
+	if (!bus_start()) return -1;
+	if ((rc = bus_write((uint8_t)(addr << 1))) != 0) { bus_stop(); return rc < 0 ? -1 : -2; }
+	if ((rc = bus_write(reg)) != 0 || (rc = bus_write((uint8_t)(value >> 8))) != 0 || (rc = bus_write((uint8_t)value)) != 0) {
+		bus_stop();
+		return rc < 0 ? -1 : -3;
+	}
+	bus_stop();
+	return 0;
+}
+
+/* The bus at rest (both lines high), or made so: a data line held low (an amplifier cut off in the middle of a byte) is clocked until
+ * it lets go, at most nine clocks, then a stop. A clock line held low is left alone. */
+static bool
+bus_ready(void)
+{
+	if (line_in(PIN_SDA) && line_in(PIN_SCL)) return true;
+	if (!line_in(PIN_SCL)) return false;
+	for (unsigned i = 0; i < 9 && !line_in(PIN_SDA); i++) {
+		line_low(PIN_SCL);
+		IODelay(HALF_US);
+		if (!scl_release()) return false;
+		IODelay(HALF_US);
+	}
+	bus_stop();
+	return line_in(PIN_SDA) && line_in(PIN_SCL);
+}
+
+static void pins_take(void);
+static void pins_restore(void);
+
+/* One transaction each, for BostonAudioReach.c's amplifier sequences: 0, or negative (-1 bus stuck, -2 address NACK, -3 register NACK,
+ * -4 the bus is not set up: no `audio` command ran yet). */
+int
+boston_audio_i2c_read(uint8_t addr, uint8_t reg, uint16_t *value)
+{
+	if (!tlmm || !bus_lock) return -4;
+	IOLockLock(bus_lock);
+	pins_take();
+	const int rc = bus_ready() ? amp_read16(addr, reg) : -1;
+	pins_restore();
+	IOLockUnlock(bus_lock);
+	if (rc < 0) return rc;
+	*value = (uint16_t)rc;
+	return 0;
+}
+
+int
+boston_audio_i2c_write(uint8_t addr, uint8_t reg, uint16_t value)
+{
+	if (!tlmm || !bus_lock) return -4;
+	IOLockLock(bus_lock);
+	pins_take();
+	const int rc = bus_ready() ? amp_write16(addr, reg, value) : -1;
+	pins_restore();
+	IOLockUnlock(bus_lock);
+	return rc;
+}
+
 static void
 pins_take(void)
 {
@@ -172,11 +253,13 @@ amps_probe(char *out, size_t size)
 	static const uint8_t regs[5] = { 0x00, 0x01, 0x04, 0x05, 0x06 };
 	char line[160];
 
+	IOLockLock(bus_lock);
 	pins_take();
 	const unsigned idle_sda = line_in(PIN_SDA), idle_scl = line_in(PIN_SCL);
 	snprintf(out, size, "[usb] AUDIO amps: bus idle sda %u scl %u (cfg %#x/%#x)", idle_sda, idle_scl, saved_cfg[0], saved_cfg[1]);
 	if (!idle_sda || !idle_scl) {
 		pins_restore();
+		IOLockUnlock(bus_lock);
 		strlcat(out, ": bus not idle, nothing sent\r\n", size);
 		printf("boston audio: %s", out);
 		return;
@@ -193,6 +276,7 @@ amps_probe(char *out, size_t size)
 		}
 	}
 	pins_restore();
+	IOLockUnlock(bus_lock);
 	strlcat(out, "\r\n", size);
 	printf("boston audio: %s", out);
 }
@@ -244,8 +328,13 @@ boston_audio_command(const char *args, char *out, size_t size)
 {
 	while (*args == ' ') args++;
 	if (!tlmm) tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
-	if (!tlmm) { snprintf(out, size, "[usb] AUDIO: TLMM not mapped\r\n"); return 0; }
-	if (!strcmp(args, "amps")) { amps_probe(out, size); return 0; }
+	if (!bus_lock) bus_lock = IOLockAlloc();
+	if (!tlmm || !bus_lock) { snprintf(out, size, "[usb] AUDIO: TLMM not mapped\r\n"); return 0; }
+	if (!strcmp(args, "amps")) {
+		if (boston_audio_busy()) snprintf(out, size, "[usb] AUDIO amps: the audio thread is running (`audio path`, `audio stop`)\r\n");
+		else amps_probe(out, size);
+		return 0;
+	}
 	if (!strcmp(args, "adsp") || !strcmp(args, "adsp pmic")) {
 		/* boot the audio DSP and bring its GLINK up (once per boot). The image is chosen as stock chooses it: the qfprom adsp_variant
 		 * cell, 4 -> adsp2 (boston), else adsp. `audio adsp pmic` also accepts the DSP's PMIC channels (listeners only). */
@@ -254,6 +343,9 @@ boston_audio_command(const char *args, char *out, size_t size)
 		printf("boston audio: adsp variant fuse %d -> %s\n", variant, variant == 4 ? "adsp2" : "adsp");
 		const int rc = boston_adsp_start(2);
 		if (!rc) {
+			/* "adsp_apps" (the DSP opens it once GLINK is up; BostonAdsp.cpp's GLINK answers only channels registered by then) */
+			const int gpr = boston_gpr_register();
+			printf("boston audio: GPR channel adsp_apps %s (%d)\n", gpr ? "NOT registered" : "registered", gpr);
 			boston_adsp_heartbeat();
 			if (!strcmp(args, "adsp pmic")) {
 				sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &pmic_client, (void *)(uintptr_t)0);
@@ -270,7 +362,46 @@ boston_audio_command(const char *args, char *out, size_t size)
 		return 0;
 	}
 	if (!*args) { adsp_status(out, size); return 0; }
-	snprintf(out, size, "[usb] AUDIO: stages: amps (read the two AW88261), adsp (boot the audio DSP); `audio` = DSP status\r\n");
+	if (!strcmp(args, "path")) { boston_audio_path_status(out, size); return 0; }
+	if (!strcmp(args, "gpr")) {
+		const int rc = boston_audio_gpr_start();
+		snprintf(out, size, rc == -16 ? "[usb] AUDIO gpr: the audio thread is running (`audio path`)\r\n" :
+		    rc ? "[usb] AUDIO gpr: not started (%d)\r\n" : "[usb] AUDIO gpr: started; `audio path` shows the outcome\r\n", rc);
+		return 0;
+	}
+	if (!strncmp(args, "tone", 4) && (!args[4] || args[4] == ' ')) {
+		/* audio tone [db] [both]: db below full scale (default 30, never louder than the ceiling); both: the earpiece too */
+		unsigned db = 0;
+		int both = 0, bad = 0;
+		for (const char *p = args + 4; *p; ) {
+			while (*p == ' ') p++;
+			if (!*p) break;
+			if (!strncmp(p, "both", 4) && (!p[4] || p[4] == ' ')) { both = 1; p += 4; continue; }
+			if (*p >= '0' && *p <= '9') {
+				unsigned v = 0;
+				while (*p >= '0' && *p <= '9') { v = v * 10 + (unsigned)(*p - '0'); if (v > 1000) v = 1000; p++; }
+				db = v;
+				continue;
+			}
+			bad = 1;
+			break;
+		}
+		if (bad) { snprintf(out, size, "[usb] AUDIO tone: usage `audio tone [db below full scale] [both]`\r\n"); return 0; }
+		const int rc = boston_audio_tone_start(db, both);
+		if (rc == -16) snprintf(out, size, "[usb] AUDIO tone: the audio thread is running (`audio path`, `audio stop`)\r\n");
+		else if (rc == -114) snprintf(out, size, "[usb] AUDIO tone: an earlier run left DSP resources held: `audio stop` first\r\n");
+		else if (rc) snprintf(out, size, "[usb] AUDIO tone: not started (%d)\r\n", rc);
+		else snprintf(out, size, "[usb] AUDIO tone: started (%s); `audio path` shows the outcome, `audio stop` ends it\r\n",
+		    both ? "0x34 and 0x35" : "bottom speaker 0x34");
+		return 0;
+	}
+	if (!strcmp(args, "stop")) {
+		const int rc = boston_audio_stop();
+		snprintf(out, size, rc == 1 ? "[usb] AUDIO stop: asked the running stage to stop\r\n" :
+		    rc ? "[usb] AUDIO stop: not started (%d)\r\n" : "[usb] AUDIO stop: teardown started; `audio path` shows the outcome\r\n", rc);
+		return 0;
+	}
+	snprintf(out, size, "[usb] AUDIO: stages: amps, adsp, gpr, tone [db] [both], stop, path; `audio` = DSP status\r\n");
 	return 0;
 }
 

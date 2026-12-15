@@ -62,7 +62,7 @@ constexpr int kIrqBase = 1000;
 constexpr uint64_t kSmmu = 0x15000000, kSmmuBytes = 0xd0000;
 constexpr uint16_t kStreams[2] = {0x4c0, 0x4c1};          // iommus <&apps_smmu 0x4c0 0x1>: the mask covers both
 constexpr uint64_t kMpss = 0x8bc00000, kMpssSize = 0xf000000, kWindowDefault = 0x8c000000;
-constexpr unsigned kWindowMibM3 = 32, kWindowMibM2 = 4;
+constexpr unsigned kWindowMibM3 = 32, kWindowMibM2 = 32;   // the same: the window is reserved memory, and M2 then M3 on one boot keeps it
 constexpr unsigned kLines = 128, kLineBytes = 112, kRxQueue = 64;
 // ath10k_debug_mask for the bring-up: QMI (0x200000), SNOC (0x100000), BOOT (0x20): the QMI steps' own lines tell the stages
 constexpr unsigned kDebugDefault = 0x300020;
@@ -455,6 +455,7 @@ void pSleep(unsigned ms) {
     if (__atomic_exchange_n(&gKick, 0u, __ATOMIC_ACQ_REL)) {clear_wait(current_thread(), THREAD_AWAKENED); return;}
     thread_block(THREAD_CONTINUE_NULL);
 }
+void stageReportFromPoll();
 void pPoll() {
     if (__atomic_exchange_n(&gLinkChanged, 0u, __ATOMIC_ACQ_REL)) {
         const int state = __atomic_load_n(&gLinkState, __ATOMIC_ACQUIRE);
@@ -466,6 +467,7 @@ void pPoll() {
     rxDrain(true);
     const uint32_t vectors = __atomic_exchange_n(&gIrqPending, 0u, __ATOMIC_ACQ_REL);
     if (vectors) nw_wifi_irq_pending(vectors);
+    stageReportFromPoll();
 }
 void pHalt() {
     logf(1, "the module hit a BUG: this thread parks (the WPSS keeps running; `wifi stop` stops it)");
@@ -505,7 +507,10 @@ const char *stageName(uint32_t s) {
     static const char *const names[8] = {"idle", "probed", "wlfw", "cap", "bdf", "fw_ready", "wmi_ready", "wiphy"};
     return s < 8 ? names[s] : "?";
 }
+bool gReporting;
 void stageReport() {
+    if (gReporting) return;
+    gReporting = true;
     nw_wifi_snoc_status(&gStatus);
     while (gStageLogged < gStatus.stage) {
         const uint32_t s = ++gStageLogged;
@@ -523,6 +528,16 @@ void stageReport() {
         default: logf(6, "stage %u %s", s, stageName(s)); break;
         }
     }
+    gReporting = false;
+}
+// The stages also from the board poll, which the dispatcher calls inside nested waits: ath10k's register work (the copy engines, HTC,
+// WMI, the wiphy) runs for seconds inside one nw_wifi_step, and its stages were logged only when it returned (FW_READY "after 11924 ms").
+void stageReportFromPoll() {
+    static uint64_t next;
+    const uint64_t now = pNowMs();
+    if (now < next || __atomic_load_n(&gThread, __ATOMIC_ACQUIRE) != ThRunning) return;
+    next = now + 100;
+    stageReport();
 }
 void worker(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "boston-wlan");
@@ -634,17 +649,62 @@ void boston_wlan::statusLine(char *out, size_t size) {
     uint32_t in = 0, outs = 0, dropped = 0, irqs = 0;
     boston_wpss::moduleCounters(&in, &outs, &dropped);
     for (unsigned i = 0; i < 12; ++i) irqs += gIrqCount[i];
+    // What the dispatcher runs (nw_wifi_where: kind 1 interrupt, 2 timer, 3 work, 4 board poll; the function as an offset from the
+    // module's lx_now_ms, _nwk_lx_now_ms in the kernel's symbol table; the nesting depth, >1 inside a wait; for how long).
+    uint64_t where[4];
+    for (unsigned i = 0; i < 4; ++i) where[i] = nw_wifi_where[i];
+    const uint64_t whereAge = where[3] && pNowMs() >= where[3] ? pNowMs() - where[3] : 0;
     const int n = snprintf(out, size, "[usb] WLAN: M%u %s (%d) st %u %s err %d | qrtr %u/%u link %u/%u drop %u+%u | wlfw %u:%x | chip %x fam %x "
-                           "board %x soc %x fw %x %s | ce %x/%x irqs %u att %x | rails %x votes %u pu-refused %u | dma %llu/%llu KiB%s smmu %x",
+                           "board %x soc %x fw %x %s | ce %x/%x irqs %u att %x | rails %x votes %u pu-refused %u | dma %llu/%llu KiB%s smmu %x "
+                           "| where k%llu fn%+lld d%llu %llums",
                            gMode, threads[gThread % 5], gStartResult, s.stage, stageName(s.stage), s.last_error, s.qrtr_rx, s.qrtr_tx, in, outs,
                            dropped, gRxDropped, s.wlfw_node, s.wlfw_port, s.chip_id, s.chip_family, s.board_id, s.soc_id, s.fw_version,
                            s.fw_build_id[0] ? s.fw_build_id : "-", s.ce_irqs, s.ce_enabled, irqs, gIrqAttached, gRailsHeld, gRailVotes,
                            gPowerUpRefused, (unsigned long long)(gArena.used >> 10), (unsigned long long)(gArena.bytes >> 10),
-                           gArena.fixed ? " (mpss)" : "", (uint32_t)gSmmuResult);
+                           gArena.fixed ? " (mpss)" : "", (uint32_t)gSmmuResult, (unsigned long long)where[0], (long long)where[1],
+                           (unsigned long long)where[2], (unsigned long long)whereAge);
     if (size >= 3) {
         size_t m = n < 0 ? 0 : (size_t)n > size - 3 ? size - 3 : (size_t)n;
         out[m] = '\r'; out[m + 1] = '\n'; out[m + 2] = 0;
     }
+}
+// M4 (USB `wifi scan`, then `wifi list`): the module's own station interface (nw_abi.h), as the network side will use it.
+int boston_wlan::scan() {
+    if (!running()) return -19;
+    return nw_wifi_scan(nullptr, 0);
+}
+void boston_wlan::scanLine(char *out, size_t size) {
+    static const char *const states[] = {"off", "idle", "scanning", "auth", "assoc", "keys", "up"};
+    nw_wifi_status st = {};
+    if (!running()) {snprintf(out, size, "[usb] WLAN scan: the module is not running\r\n"); return;}
+    nw_wifi_status_get(&st);
+    const int count = nw_wifi_bss_count();
+    int used = snprintf(out, size, "[usb] WLAN scan: state %s result %d, %d networks:", st.state < 7 ? states[st.state] : "?", st.result, count);
+    // strongest first: repeated selection over the snapshot (count is small)
+    int8_t below = 127;
+    int lastIndex = -1;
+    static nw_bss_info info;
+    for (int shown = 0; shown < count; ++shown) {   // every network to the log; into the reply as many as fit
+        int best = -1;
+        int8_t bestSignal = -128;
+        for (int i = 0; i < count; ++i) {
+            if (nw_wifi_bss_get(i, &info)) continue;
+            const bool after = info.signal_dbm < below || (info.signal_dbm == below && i > lastIndex);
+            if (after && (best < 0 || info.signal_dbm > bestSignal)) {best = i; bestSignal = info.signal_dbm;}
+        }
+        if (best < 0 || nw_wifi_bss_get(best, &info)) break;
+        below = info.signal_dbm; lastIndex = best;
+        char name[33];
+        const unsigned n = info.ssid_len <= 32 ? info.ssid_len : 32;
+        for (unsigned k = 0; k < n; ++k) name[k] = info.ssid[k] >= 0x20 && info.ssid[k] < 0x7f ? (char)info.ssid[k] : '?';
+        name[n] = 0;
+        printf("boston wlan: bss %2d: %-32s %u MHz %d dBm caps %#x age %u ms\n", shown, n ? name : "(hidden)", info.freq_mhz, info.signal_dbm,
+               info.caps, info.age_ms);
+        if (used > 0 && (size_t)used + 52 < size)
+            used += snprintf(out + used, size - (size_t)used, " [%s %u MHz %d dBm]", n ? name : "(hidden)", info.freq_mhz, info.signal_dbm);
+    }
+    if (used > 0 && (size_t)used + 3 < size) snprintf(out + used, size - (size_t)used, "\r\n");
+    else if (size > 3) snprintf(out + size - 3, 3, "\r\n");
 }
 unsigned boston_wlan::logLine(unsigned i, char *out, unsigned len) {
     const uint32_t count = __atomic_load_n(&gLineCount, __ATOMIC_ACQUIRE);

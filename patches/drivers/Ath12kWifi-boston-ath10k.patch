@@ -3,7 +3,10 @@ WLAN firmware, WLAN.HL.3.4.3, runs on the WPSS), next to its ath12k build, which
   git -C drivers/Ath12kWifi apply ../../patches/drivers/Ath12kWifi-boston-ath10k.patch
 Part 1: runtime hooks (include/nw_abi.h: struct nw_board snoc_* fields, NW_SNOC_* flags, nw_wifi_qrtr_*, nw_wifi_snoc_*; lx_pci.h /
 lx_os.h: platform_driver.shutdown and device_driver.of_match_table, as UniXNU-asteroids' Ath11kWifi; lx_rt.c: lx_log prints "%pV";
-tools/fetch-sources.py: non-cone sparse checkout and the locked commit of a moved branch, for git 2.55).
+tools/fetch-sources.py: non-cone sparse checkout and the locked commit of a moved branch, for git 2.55; lx_rt.c: lx_work_deferred, the
+queued work that cannot run now, for diagnostics).
+2026-12-14 M3 fix: ath10k_aux_wq (WMI service ready) is a completion queue (ath10k-wpss.patch, core.c); timeouts in the CE/HTC/WMI
+bring-up log the deferred work and the copy engines' indices (src/nw_wifi_snoc.c).
 Part 2: the ath10k build (tools/sources-ath10k.txt, tools/prepare-ath10k.sh, tools/apply-ath10k-patches.py,
 tools/patches/ath10k-wpss.patch, shim/ath10k/, src/nw_snoc.c, src/nw_wifi_snoc.c, README). Built by scripts/build-ath10k-wifi.py.
 Notices: src/nw_snoc.c follows HakiOS wifi/lx/ath10k/host.c (MIT, (c) 2025-2026 the HakiOS authors) as a recipe and credits it;
@@ -75,7 +78,7 @@ index 1166847..c7d2abd 100644
   * lx_now_ms, the nesting depth and the millisecond it started. A board can show it when the module stops making progress. */
  extern volatile uint64_t nw_wifi_where[4];
 diff --git a/shim/include/lx_os.h b/shim/include/lx_os.h
-index 416ae3c..c3323d3 100644
+index 416ae3c..aecffb4 100644
 --- a/shim/include/lx_os.h
 +++ b/shim/include/lx_os.h
 @@ -15,7 +15,8 @@ struct device_node;
@@ -88,6 +91,14 @@ index 416ae3c..c3323d3 100644
  struct dev_pm_ops;
  struct device_type { const char *name; void (*release)(struct device *); };
  struct class { const char *name; void (*dev_release)(struct device *); };
+@@ -140,6 +141,7 @@ extern void (*lx_log_tap)(int level, const char *line);   /* sees every line aft
+ int lx_pump(void);               /* runs one round of ready work; returns nonzero if anything ran */
+ void lx_irq_polling(int enabled);
+ unsigned lx_next_wait_ms(unsigned maximum);
++int lx_work_deferred(char *text, int size);   /* diagnostics: queued work that cannot run now (by queue), after the mutexes held */
+ int net_ratelimit(void);
+ void lx_idle(unsigned int ms);   /* nothing ready: let the clock advance and device events arrive */
+ #define wait_event_timeout(w, cond, tmo_j) ({ \
 diff --git a/shim/include/lx_pci.h b/shim/include/lx_pci.h
 index 64fc1ef..4ac79af 100644
 --- a/shim/include/lx_pci.h
@@ -102,10 +113,36 @@ index 64fc1ef..4ac79af 100644
  #define MODULE_DEVICE_TABLE_LX(...)
  struct qcom_smem_state; struct clk; struct regulator; struct rproc;
 diff --git a/shim/src/lx_rt.c b/shim/src/lx_rt.c
-index b50e0ac..35ba562 100644
+index b50e0ac..5dcb105 100644
 --- a/shim/src/lx_rt.c
 +++ b/shim/src/lx_rt.c
-@@ -183,7 +183,16 @@ void lx_warn(const char *f, int l) { lx_log(4, "warning at %s:%d", f, l); }
+@@ -103,6 +103,25 @@ static bool work_runnable(const struct work_struct *work) {
+   for (int i = 0; i < g_nrunning; i++) if (g_running_queue[i] == work->queue) active++;
+   return active < work->queue->max_active;
+ }
++/* Diagnostics: the queued work that cannot run now, as "queue xN" per queue, after the number of mutexes held. Ordinary work waits
++ * while a mutex is held (only completion queues run inside such a wait), so a wait that times out with its completer listed here is an
++ * executor-role problem, not a device one. Returns the number of such items. */
++int lx_work_deferred(char *text, int size) {
++  const struct workqueue_struct *queues[8]; unsigned counts[8], n = 0; int items = 0;
++  for (struct list_head *p = g_work.next; p != &g_work; p = p->next) {
++    const struct work_struct *work = container_of(p, struct work_struct, entry);
++    if (work_runnable(work)) continue;
++    items++;
++    unsigned i = 0; while (i < n && queues[i] != work->queue) i++;
++    if (i == n && n < 8) { queues[n] = work->queue; counts[n++] = 0; }
++    if (i < n) counts[i]++;
++  }
++  if (size <= 0) return items;
++  int o = snprintf(text, (size_t)size, "mutexes %u, %d deferred", __atomic_load_n(&mutexes_held, __ATOMIC_ACQUIRE), items);
++  for (unsigned i = 0; i < n && o > 0 && o < size; i++)
++    o += snprintf(text + o, (size_t)(size - o), "%s %s x%u", i ? "," : ":", queues[i]->name, counts[i]);
++  return items;
++}
+ bool lx_mutex_trylock(struct mutex *mutex) {
+   int expected = 0;
+   if (!__atomic_compare_exchange_n(&mutex->held, &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+@@ -183,7 +202,16 @@ void lx_warn(const char *f, int l) { lx_log(4, "warning at %s:%d", f, l); }
  void lx_bug(const char *f, int l) { lx_log(3, "bug at %s:%d", f, l); lx_plat->halt(); for (;;) {} }
  void (*lx_log_tap)(int level, const char *line);
  void lx_log(int level, const char *fmt, ...) {
@@ -150,10 +187,10 @@ index d3ee17f..c451efe 100644
                for path in source["required"]}
      return {"revision": revision, "files_sha256": hashes}
 diff --git a/README.md b/README.md
-index 6334671..8ceb4a3 100644
+index 6334671..b3fc544 100644
 --- a/README.md
 +++ b/README.md
-@@ -85,6 +85,36 @@ Firmware loads through VFS from
+@@ -85,6 +85,40 @@ Firmware loads through VFS from
  `package/WifiFirmware.h` in the board repository defines the loader/packer path;
  a local manifest pins the firmware sizes and SHA-256 hashes.
  
@@ -177,7 +214,11 @@ index 6334671..8ceb4a3 100644
 +(recorded in `out/ath10k-patches.json`): the WPSS restart notifier, boston's
 +supply names, the backported `qcom,snoc-host-cap-skip-quirk`, the capability
 +request before an early FW_READY, no MSA dump, an optional `regdb.bin`
-+download, and no ACPI. `shim/ath10k/lx_ath10k.h` maps the further kernel
++download, no ACPI, and `ath10k_aux_wq` as a completion queue: its
++service-ready work completes what `ath10k_core_start` waits for with
++`conf_mutex` held, and the single executor defers ordinary work while a
++mutex is held. On a CE/HTC/WMI wait that times out, `src/nw_wifi_snoc.c` logs
++the deferred work (`lx_work_deferred`) and the copy engines' indices. `shim/ath10k/lx_ath10k.h` maps the further kernel
 +calls ath10k makes. The board's `build-ath10k-wifi.py` compiles the manifest
 +with these flags and links it with `ld -r`; every undefined symbol must be an
 +XNU export (14: the ath12k build's 13 and `strlcat`).
@@ -489,10 +530,10 @@ index 0000000..f25a8fe
 +#endif
 diff --git a/src/nw_snoc.c b/src/nw_snoc.c
 new file mode 100644
-index 0000000..b8684ea
+index 0000000..850c52f
 --- /dev/null
 +++ b/src/nw_snoc.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,198 @@
 +/* The SNOC platform device ath10k_snoc probes, on a board without a Linux device model: a WCN399x whose WLAN firmware runs on a remote
 + * processor (boston: the WPSS of SM7435, WLAN.HL.3.4.3), described by the board's struct nw_board (snoc_* fields). This file gives
 + * ath10k what Linux's devicetree, platform bus, regulator, interrupt, remoteproc and SCM layers give it:
@@ -637,20 +678,23 @@ index 0000000..b8684ea
 +
 +/* ---- supplies: ath10k's votes go to the board, which keeps its own vote for as long as the WLAN firmware runs (icnss2 holds the
 + * rails from MSA_READY on; ath10k drops them at every power-down, e.g. when the interface goes down) ---- */
-+static const char *g_rail[8]; static int g_rails;
++static const char *g_rail[8]; static int g_rails, g_powered;
++/* Whether ath10k has the chip's supplies on (its hif power-up got past the supplies): the copy engine registers are live then. */
++int nw_snoc_powered(void) { return g_powered; }
 +int nw_snoc_regulator_get(int count, struct regulator_bulk_data *rails) {
 +  if (count < 0 || count > (int)ARRAY_SIZE(g_rail)) return -EINVAL;
 +  for (int i = 0; i < count; i++) { g_rail[i] = rails[i].supply; rails[i].consumer = (struct regulator *)&g_rail[i]; }
 +  g_rails = count; return 0; }
 +int nw_snoc_regulator_enable(int count, struct regulator_bulk_data *rails) {
-+  if (!nw_board || !nw_board->snoc_rail) return 0;
++  if (!nw_board || !nw_board->snoc_rail) { g_powered = 1; return 0; }
 +  for (int i = 0; i < count; i++) {
 +    int r = nw_board->snoc_rail(rails[i].supply, 1);
 +    if (r) { lx_log(3, "wifi: snoc: supply %s: %d", rails[i].supply, r); while (i--) nw_board->snoc_rail(rails[i].supply, 0); return r; }
 +  }
-+  return 0; }
++  g_powered = 1; return 0; }
 +int nw_snoc_regulator_disable(int count, struct regulator_bulk_data *rails) {
 +  int first = 0;
++  g_powered = 0;
 +  if (!nw_board || !nw_board->snoc_rail) return 0;
 +  for (int i = count - 1; i >= 0; i--) { int r = nw_board->snoc_rail(rails[i].supply, 0); if (r && !first) first = r; }
 +  return first; }
@@ -686,14 +730,14 @@ index 0000000..b8684ea
 +void nw_wifi_qrtr_up(void) { nw_snoc_qrtr_start(); }
 +void nw_snoc_counters(uint32_t *rx, uint32_t *tx) { *rx = g_qrtr_rx; *tx = g_qrtr_tx; }
 +void nw_snoc_reset(void) {
-+  g_endpoint = 0; g_qrtr_rx = g_qrtr_tx = 0; g_ssr = NULL; g_rails = 0;
++  g_endpoint = 0; g_qrtr_rx = g_qrtr_tx = 0; g_ssr = NULL; g_rails = 0; g_powered = 0;
 +  memset(g_irq, 0, sizeof g_irq); }
 diff --git a/src/nw_wifi_snoc.c b/src/nw_wifi_snoc.c
 new file mode 100644
-index 0000000..757e87d
+index 0000000..3c603fc
 --- /dev/null
 +++ b/src/nw_wifi_snoc.c
-@@ -0,0 +1,145 @@
+@@ -0,0 +1,186 @@
 +/* Start the original cfg80211/mac80211 stack and the board's ath10k SNOC transport (the ath10k build, tools/sources-ath10k.txt; the
 + * ath12k build's counterpart is src/nw_wifi.c). The station interface, the native control endpoint and the buffers are the shared
 + * runtime's; this file only differs in the driver it starts, the SNOC device (src/nw_snoc.c) and what it reports to the board. */
@@ -704,6 +748,7 @@ index 0000000..757e87d
 +#include "debug.h"
 +#include "snoc.h"
 +#include "qmi.h"
++#include "ce.h"
 +#include "nw_qrtr.h"
 +#include "nw_mainline.h"
 +#include "nw_wifi.h"
@@ -721,6 +766,7 @@ index 0000000..757e87d
 +void nw_snoc_qrtr_start(void);
 +void nw_snoc_counters(uint32_t *rx, uint32_t *tx);
 +void nw_snoc_reset(void);
++int nw_snoc_powered(void);
 +
 +struct nw_wifi_stats nw_wifi_stats;
 +static struct ieee80211_hw *g_hw;
@@ -755,16 +801,55 @@ index 0000000..757e87d
 +static int has_text(const char *s, const char *w) {
 +  for (; *s; s++) { const char *a = s, *b = w; while (*a && *b && *a == *b) { a++; b++; } if (!*b) return 1; }
 +  return 0; }
-+/* ath10k's own lines tell the steps that leave no state behind: the board data sent (QMI debug), WMI ready (the boot info line). */
-+static void log_tap(int level, const char *line) {
-+  if (has_text(line, "qmi bdf download request completed") || has_text(line, "qmi cal report request completed")) g_snoc.bdf = true;
-+  if (has_text(line, "htt-ver ") || has_text(line, "wmi event ready")) g_snoc.wmi_ready = true;
-+  if (level <= 3 && (has_text(line, "qmi") || has_text(line, "snoc") || has_text(line, "wlan") || has_text(line, "firmware"))) {
-+    const char *c = NULL; long v = 0;
-+    for (const char *q = line; *q; q++) if (*q == ':') c = q;
-+    if (c) { c++; while (*c == ' ') c++; bool neg = *c == '-'; if (neg) c++; while (*c >= '0' && *c <= '9') v = v * 10 + (*c++ - '0'); if (neg) v = -v; }
-+    g_snoc.error = v ? (int32_t)v : -1;
++/* The copy engines as host and device see them, for a wait that timed out in the CE/HTC/WMI bring-up: per CE the host's software and
++ * write indices, the device's read indices from its registers and from the read-index copy it keeps in host memory (rri_on_ddr),
++ * the interrupt enables; then the HTC endpoints. Only called when ath10k reports such a timeout, i.e. with the copy engines powered. */
++static void ce_dump(struct ath10k *ar) {
++  struct ath10k_ce *ce = ath10k_ce_priv(ar); struct ath10k_snoc *snoc = ath10k_snoc_priv(ar);
++  if (!ce || !snoc->mem || !ar->hw_ce_regs) return;
++  for (unsigned i = 0; i < 4; i++) {
++    struct ath10k_ce_pipe *p = &ce->ce_states[i];
++    const u32 base = ath10k_ce_base_address(ar, i);
++    const u32 srri = readl((u8 *)snoc->mem + base + ar->hw_ce_regs->current_srri_addr);
++    const u32 drri = readl((u8 *)snoc->mem + base + ar->hw_ce_regs->current_drri_addr);
++    const u32 ie = readl((u8 *)snoc->mem + base + ar->hw_ce_regs->host_ie_addr);
++    const u32 ddr = ce->vaddr_rri ? ce->vaddr_rri[i] : 0xffffffffu;
++    lx_log(4, "wifi: snoc: ce%u src sw %d wr %d | dst sw %d wr %d | hw srri %u drri %u | ddr %#x | ie %#x", i,
++           p->src_ring ? (int)p->src_ring->sw_index : -1, p->src_ring ? (int)p->src_ring->write_index : -1,
++           p->dest_ring ? (int)p->dest_ring->sw_index : -1, p->dest_ring ? (int)p->dest_ring->write_index : -1, srri, drri, ddr, ie);
 +  }
++  for (unsigned e = 0; e < ATH10K_HTC_EP_COUNT; e++) {
++    struct ath10k_htc_ep *ep = &ar->htc.endpoint[e];
++    if (!ep->service_id) continue;
++    lx_log(4, "wifi: snoc: htc ep%u service %#x ul %u dl %u credits %d", e, ep->service_id, ep->ul_pipe_id, ep->dl_pipe_id, ep->tx_credits);
++  }
++}
++/* ath10k's own lines tell the steps that leave no state behind: the board data sent (QMI debug), WMI ready (the boot info line).
++ * A wait that timed out in the copy engine / HTC / WMI bring-up also gets the executor's deferred work and the copy engines' state. */
++static void log_tap(int level, const char *line) {
++  static int inside;
++  if (inside) return;
++  inside = 1;
++  if (has_text(line, "qmi bdf download request completed") || has_text(line, "qmi cal report request completed")) g_snoc.bdf = true;
++  if (has_text(line, "htt-ver ") || has_text(line, "wmi event ready") || has_text(line, "lx: wmi ready event")) g_snoc.wmi_ready = true;
++  if (level <= 3) {   /* the last number of an error line: "...: -110" or "... (-110)" */
++    long v = 0; bool seen = false;
++    for (const char *q = line; *q; q++) {
++      if (*q < '0' || *q > '9') continue;
++      const bool neg = q > line && q[-1] == '-'; long n = 0;
++      while (*q >= '0' && *q <= '9') n = n * 10 + (*q++ - '0');
++      v = neg ? -n : n; seen = true; q--;
++    }
++    g_snoc.error = seen && v ? (int32_t)v : -1;
++  }
++  if (has_text(line, "polling..") || has_text(line, "polling timed out") || has_text(line, "ctl_resp never") ||
++      has_text(line, "not received") || has_text(line, "timed out")) {
++    char text[200]; lx_work_deferred(text, sizeof text);
++    lx_log(4, "wifi: snoc: executor: %s", text);
++    struct ath10k *ar = drv_started ? nw_snoc_ar() : NULL;
++    if (ar && nw_snoc_powered()) ce_dump(ar);   /* only with the supplies on: the copy engine registers are live */
++  }
++  inside = 0;
 +}
 +void nw_wifi_snoc_status(struct nw_snoc_status *out) {
 +  memset(out, 0, sizeof *out);
@@ -841,10 +926,10 @@ index 0000000..757e87d
 +}
 diff --git a/tests/ath10k_qmi_test.c b/tests/ath10k_qmi_test.c
 new file mode 100644
-index 0000000..57cf7fc
+index 0000000..b7ed677
 --- /dev/null
 +++ b/tests/ath10k_qmi_test.c
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,259 @@
 +/* The ath10k build's M2 path on the host: the production sources of tools/sources-ath10k.txt (ath10k_snoc, its QMI client, the QMI
 + * library, the QRTR router, cfg80211/mac80211) against a simulated WLFW server behind a simulated remote router. The board side does
 + * what boston's BostonWifiModule.cpp does: it describes the SNOC device, carries QRTR packets, replays the remote's NEW_SERVER, serves
@@ -857,6 +942,7 @@ index 0000000..57cf7fc
 +#include "nw_control_endpoint.h"
 +#include <linux/soc/qcom/qmi.h>
 +#include "qmi_wlfw_v01.h"
++#include "core.h"
 +#include <stdio.h>
 +#include <stdlib.h>
 +#include <time.h>
@@ -987,6 +1073,30 @@ index 0000000..57cf7fc
 +  return 0;
 +}
 +
++/* The executor roles M3 depends on: ath10k_core_start waits for WMI service ready with conf_mutex held, and the service-ready work
++ * runs on ath10k_aux_wq. Ordinary work waits while a mutex is held (the cause of "wmi service ready event not received" on boston,
++ * 2026-12-14); the aux queue is a completion queue (ath10k-wpss.patch) and runs inside such a wait. */
++struct ath10k *nw_snoc_ar(void);
++static struct completion work_done;
++static void complete_work(struct work_struct *w) { (void)w; complete(&work_done); }
++static void executor_roles(void) {
++  struct ath10k *ar = nw_snoc_ar(); CHECK(ar && ar->workqueue_aux);
++  static struct work_struct work; INIT_WORK(&work, complete_work);
++  struct workqueue_struct *ordinary = alloc_ordered_workqueue("test_ordinary", 0); CHECK(ordinary);
++  char text[200];
++  mutex_lock(&ar->conf_mutex);
++  init_completion(&work_done); queue_work(ordinary, &work);
++  CHECK(!wait_for_completion_timeout(&work_done, 50));          /* ordinary work waits while a mutex is held */
++  CHECK(lx_work_deferred(text, sizeof text) >= 1 && strstr(text, "test_ordinary x1") && strstr(text, "mutexes 1"));
++  mutex_unlock(&ar->conf_mutex);
++  CHECK(wait_for_completion_timeout(&work_done, 1000));          /* and runs once it is released */
++  mutex_lock(&ar->conf_mutex);
++  init_completion(&work_done); queue_work(ar->workqueue_aux, &work);
++  CHECK(wait_for_completion_timeout(&work_done, 1000));          /* ath10k_aux_wq runs inside the wait */
++  mutex_unlock(&ar->conf_mutex);
++  destroy_workqueue(ordinary);
++  fprintf(stderr, "executor: \"%s\" while conf_mutex was held; ath10k_aux_wq ran inside the wait\n", text);
++}
 +static void run_m2(void) {
 +  memset(seen, 0, sizeof seen); norder = hellos = 0; board_len = regdb_len = 0; msa_addr = 0; msa_size = 0;
 +  saw_power_up_refused = saw_probe_fw_failed = 0; rails_on_asked = 0; served[0] = 0;
@@ -1030,10 +1140,12 @@ index 0000000..57cf7fc
 +  CHECK(rails_on_asked >= 1 && saw_power_up_refused && saw_probe_fw_failed);   /* the M2 stop point */
 +  CHECK(!msa_mapped && registers != NULL);              /* membase mapped, the MSA never */
 +  CHECK(st.ce_irqs == 0xfff && st.ce_enabled == 0);     /* twelve CE lines requested, none enabled */
++  executor_roles();
 +  nw_wifi_stop();
 +  printf("run 1, ath10k M2 (simulated WLFW): IND_REGISTER, MSA_INFO %#llx+%#x, MSA_READY, CAP (chip %#x board %#x soc %#x), regdb (%zu bytes, "
 +         "bdf_type 4) and board data (%zu bytes) byte for byte, CAL_REPORT, FW_READY -> core registered; no HOST_CAP, no WLAN_CFG/MODE, "
-+         "copy engine power-up refused at the M2 stop point, MSA never mapped, %d CE mask calls, clean stop\n",
++         "copy engine power-up refused at the M2 stop point, MSA never mapped, %d CE mask calls, ath10k_aux_wq runs while conf_mutex is "
++         "held, clean stop\n",
 +         (unsigned long long)msa_addr, msa_size, st.chip_id, st.board_id, st.soc_id, regdb_len, board_len, irq_mask_calls);
 +}
 +/* The firmware is up before the driver (FW_READY in the indication registration's reply, as after a host-side icnss2-order
@@ -1117,10 +1229,10 @@ index 0000000..ddc4c9d
 +print(f"applied {len(records)} ath10k patch targets: {root / 'out/ath10k-patches.json'}")
 diff --git a/tools/patches/ath10k-wpss.patch b/tools/patches/ath10k-wpss.patch
 new file mode 100644
-index 0000000..fa581aa
+index 0000000..4bf5203
 --- /dev/null
 +++ b/tools/patches/ath10k-wpss.patch
-@@ -0,0 +1,270 @@
+@@ -0,0 +1,325 @@
 +ath10k (Linux v7.0.14) for a WCN399x whose WLAN firmware runs on the WPSS (boston, SM7435): applied by tools/apply-ath10k-patches.py
 +to the generated copies in out/ath10k-src (paths relative to drivers/net/wireless/ath/ath10k). ath10k is ISC-licensed; these
 +changes are under the same terms.
@@ -1139,7 +1251,29 @@ index 0000000..fa581aa
 +- qmi.c: optional regdb.bin download (bdf_type 4) before the board data, as icnss2 does, with "unixnu,regdb-download".
 +- qmi.c: with qcom,no-msa-ready-indicator, a firmware that was ready at the indication registration gets no second board data
 +  download after FW_READY was taken.
++- core.c: ath10k_aux_wq is a completion queue (LX_WQ_IO_COMPLETION, as the QMI and MHI queues of
++  linux-completion-workqueues.patch). Its service-ready work completes what ath10k_core_start waits for with conf_mutex held; the
++  module's single executor defers ordinary work while a mutex is held, so WMI service ready was received but never processed
++  ("wmi service ready event not received", boston 2026-12-14 M3).
++- wmi.c: info lines (LX_ATH10K_H) when the service ready event arrives, when its work runs, and at the ready event.
 +
++--- a/core.c
+++++ b/core.c
++@@ -3695,7 +3695,14 @@
++ 	if (!ar->workqueue)
++ 		goto err_free_mac;
++ 
+++#ifdef LX_ATH10K_H
+++	/* The service-ready work completes what ath10k_core_start waits for with conf_mutex held. The module's single executor defers
+++	 * ordinary work while a mutex is held, so this queue is a completion queue (as the QMI and MHI queues in
+++	 * linux-completion-workqueues.patch); its two works (service ready, recovery check) take no mutex. */
+++	ar->workqueue_aux = alloc_ordered_workqueue("ath10k_aux_wq", LX_WQ_IO_COMPLETION);
+++#else
++ 	ar->workqueue_aux = create_singlethread_workqueue("ath10k_aux_wq");
+++#endif
++ 	if (!ar->workqueue_aux)
++ 		goto err_free_wq;
++ 
 +--- a/mac.c
 ++++ b/mac.c
 +@@ -9869,6 +9869,7 @@
@@ -1391,6 +1525,39 @@ index 0000000..fa581aa
 + };
 + 
 + struct clk_bulk_data;
++--- a/wmi.c
+++++ b/wmi.c
++@@ -5544,6 +5544,9 @@
++ 		ath10k_warn(ar, "invalid service ready event skb\n");
++ 		return;
++ 	}
+++#ifdef LX_ATH10K_H
+++	ath10k_info(ar, "lx: wmi service ready work runs\n");
+++#endif
++ 
++ 	ret = ath10k_wmi_pull_svc_rdy(ar, skb, &arg);
++ 	if (ret) {
++@@ -5701,6 +5704,9 @@
++ 
++ void ath10k_wmi_event_service_ready(struct ath10k *ar, struct sk_buff *skb)
++ {
+++#ifdef LX_ATH10K_H
+++	ath10k_info(ar, "lx: wmi service ready event received (%u bytes)\n", skb->len);
+++#endif
++ 	ar->svc_rdy_skb = skb;
++ 	queue_work(ar->workqueue_aux, &ar->svc_rdy_work);
++ }
++@@ -5768,6 +5774,10 @@
++ 
++ 	if (is_zero_ether_addr(ar->mac_addr))
++ 		ether_addr_copy(ar->mac_addr, arg.mac_addr);
+++#ifdef LX_ATH10K_H
+++	ath10k_info(ar, "lx: wmi ready event: sw_version %#x abi %u status %d\n", __le32_to_cpu(arg.sw_version),
+++		    __le32_to_cpu(arg.abi_version), __le32_to_cpu(arg.status));
+++#endif
++ 	complete(&ar->wmi.unified_ready);
++ 	return 0;
++ }
 diff --git a/tools/prepare-ath10k.sh b/tools/prepare-ath10k.sh
 new file mode 100755
 index 0000000..734fdc5

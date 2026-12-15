@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host tests of the graph manager commands (package/ShengAudioReach.c): packet sizes, parameter block layout and the fields the DSP
-// reads, checked against the layout the DSP's reference client produces.
+// reads, checked against the layout the DSP's reference client produces. From UniXNU-asteroids package/tests/audioreach_host.c
+// (filipnavara/UniXNU-asteroids 1913e0d, BSD-2-Clause-Patent). boston: golden bytes for its speaker port (I2S on LPAIF_VA primary, SD0,
+// 48 kHz 32-bit stereo) and its PRM packets (the speaker I2S bit clock 0x108 at 3.072 MHz from port 7, as boston's audio_prm driver
+// sends it: 76 bytes; the LPASS core vote: 60 bytes), written out by hand from the AudioReach layout rather than taken from the code,
+// and the test tone's level and limiter (package/BostonTone.h).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "../ShengAudioReach.h"
 #include "../ShengGpr.h"
+#include "../BostonTone.h"
 
 static unsigned checks;
 #define CHECK(x) do {if (!(x)) {fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x); exit(1);} ++checks;} while (0)
@@ -70,8 +75,9 @@ int main(void)
     CHECK(le32(b + off[4] + 4 + 32) == AR_IID_PLAY_CNV && le32(b + off[4] + 4 + 36) == 1 && le32(b + off[4] + 4 + 40) == AR_IID_SPEAKER_I2S &&
           le32(b + off[4] + 4 + 44) == 2);
 
-    /* I2S configuration: LPAIF secondary, SD1, internal word select, 48 kHz 16-bit stereo, frame size factor 1. */
-    n = ar_config_speaker_device(b, sizeof b, 1, 9, &stereo);
+    /* I2S configuration: LPAIF secondary, SD1, internal word select, 48 kHz 16-bit stereo, frame size factor 1 (sheng's port). */
+    const ArI2s sheng = {AR_I2S_SECONDARY, AR_I2S_SD1, AR_LPAIF};
+    n = ar_config_speaker_device(b, sizeof b, 1, 9, &stereo, &sheng);
     CHECK(n && blocks(b, n, iid, id, off, 8) == 3);
     CHECK(iid[0] == AR_IID_SPEAKER_I2S && id[0] == 0x08001019 && le32(b + off[0] - 8) == 16);
     CHECK(le32(b + off[0]) == 0 && le32(b + off[0] + 4) == 1 && le16(b + off[0] + 8) == 2 && le16(b + off[0] + 10) == 1);
@@ -79,7 +85,7 @@ int main(void)
     CHECK(id[2] == 0x08001018 && le32(b + off[2]) == 1 && le32(b + off[2] - 8) == 8);
 
     /* Decoder and converter output formats. */
-    n = ar_config_playback_stream(b, sizeof b, 1, 10, &stereo);
+    n = ar_config_playback_stream(b, sizeof b, 1, 10, &stereo, &stereo);
     CHECK(n && blocks(b, n, iid, id, off, 8) == 2);
     CHECK(iid[0] == AR_IID_PLAY_DEC && iid[1] == AR_IID_PLAY_CNV && id[0] == 0x08001008 && le32(b + off[0] - 8) == 32);
     CHECK(le32(b + off[0]) == 1 && le32(b + off[0] + 4) == 0x09001000 && le32(b + off[0] + 8) == 20);
@@ -156,6 +162,105 @@ int main(void)
     r.opcode = AR_OP_PRM_REQUEST_DONE; words[0] = AR_OP_PRM_REQUEST; words[1] = 0;
     n = gpr_encode(b, sizeof b, &r, words, 8);
     CHECK(ar_parse(b, n, &a) == ArPrmDone && a.status == 0);
+
+    /* asteroids: the 3a's port (primary MI2S, here SD0; the board's default is SD1) with 32-bit slots on the wire, and the converter
+     * widening the 16-bit stream to it. */
+    const ArFormat wide = {48000, 32, 2};
+    const ArI2s primary = {AR_I2S_PRIMARY, AR_I2S_SD0, AR_LPAIF};
+    n = ar_config_speaker_device(b, sizeof b, 1, 11, &wide, &primary);
+    CHECK(n && blocks(b, n, iid, id, off, 8) == 3);
+    CHECK(id[0] == 0x08001019 && le32(b + off[0]) == 0 && le32(b + off[0] + 4) == 0 && le16(b + off[0] + 8) == 1 && le16(b + off[0] + 10) == 1);
+    CHECK(id[1] == 0x08001017 && le32(b + off[1]) == 48000 && le16(b + off[1] + 4) == 32 && le16(b + off[1] + 6) == 2);
+    n = ar_config_playback_stream(b, sizeof b, 1, 12, &stereo, &wide);
+    CHECK(n && blocks(b, n, iid, id, off, 8) == 2);
+    CHECK(iid[0] == AR_IID_PLAY_DEC && le16(b + off[0] + 12) == 16 && le16(b + off[0] + 16) == 16 && le16(b + off[0] + 18) == 15);
+    CHECK(iid[1] == AR_IID_PLAY_CNV && le16(b + off[1] + 12) == 32 && le16(b + off[1] + 16) == 32 && le16(b + off[1] + 18) == 31 &&
+          le16(b + off[1] + 22) == 3 && le16(b + off[1] + 26) == 2);
+
+
+    /* ---- boston ---- */
+    {
+        /* A packet compared word by word with the expected layout. */
+#define GOLDEN(buf, n, words) do {CHECK((n) == sizeof(words)); for (unsigned w_ = 0; w_ < sizeof(words) / 4; ++w_) CHECK(le32((buf) + 4 * w_) == (words)[w_]);} while (0)
+        /* The speaker port: SET_CFG to the APM from port 0x2001, token 0x11: I2S_INTF_CFG {LPAIF_VA 3, primary 0, SD0 mask 1, WS internal 1},
+         * HW_EP_MEDIA_FORMAT {48000, 32 bits, 2 channels, fixed point 1}, FRAME_SIZE_FACTOR {1}; each block padded to 8 bytes. */
+        static const uint32_t i2s[] = {
+            0x00008060, 0x00000302, 0x00002001, 0x00000001, 0x00000011, 0x01001006,       /* GPR: v0, 6 words, 128 bytes; 3 -> 2 */
+            0x00000000, 0x00000000, 0x00000000, 0x00000058,                               /* in band, 88 bytes */
+            0x00006051, 0x08001019, 0x00000010, 0x00000000, 0x00000003, 0x00000000, 0x00010001, 0x00000000,
+            0x00006051, 0x08001017, 0x00000010, 0x00000000, 0x0000bb80, 0x00020020, 0x00000001, 0x00000000,
+            0x00006051, 0x08001018, 0x00000008, 0x00000000, 0x00000001, 0x00000000};
+        const ArFormat wide = {48000, 32, 2};
+        const ArI2s va = {AR_I2S_PRIMARY, AR_I2S_SD0, AR_LPAIF_VA};
+        n = ar_config_speaker_device(b, sizeof b, 0x2001, 0x11, &wide, &va);
+        GOLDEN(b, n, i2s);
+        /* The bit clock: PRM request from port 7 to the PRM (port 2), token 0x22: HW clock {1 clock: 0x108, 3072000 Hz, couple-no 1,
+         * root 0}, the block exactly 20 bytes (not padded): 76 bytes in all. */
+        static const uint32_t clock_on[] = {
+            0x00004c60, 0x00000302, 0x00000007, 0x00000002, 0x00000022, 0x0100100f,
+            0x00000000, 0x00000000, 0x00000000, 0x00000024,
+            0x00000002, 0x0800102c, 0x00000014, 0x00000000, 0x00000001, 0x00000108, 0x002ee000, 0x00000001, 0x00000000};
+        n = ar_prm_clock_attr(b, sizeof b, 7, 0x22, AR_CLK_SPEAKER_I2S_IBIT, 48000u * 32u * 2u, AR_CLK_ATTR_COUPLE_NO);
+        GOLDEN(b, n, clock_on);
+        static const uint32_t clock_off[] = {
+            0x00004060, 0x00000302, 0x00000007, 0x00000002, 0x00000023, 0x01001010,
+            0x00000000, 0x00000000, 0x00000000, 0x00000018,
+            0x00000002, 0x0800102c, 0x00000008, 0x00000000, 0x00000001, 0x00000108};
+        n = ar_prm_clock_attr(b, sizeof b, 7, 0x23, AR_CLK_SPEAKER_I2S_IBIT, 0, AR_CLK_ATTR_COUPLE_NO);
+        GOLDEN(b, n, clock_off);
+        /* The LPASS core vote (hardware core block 1), request and release: 60 bytes. */
+        static const uint32_t core_on[] = {
+            0x00003c60, 0x00000302, 0x00000007, 0x00000002, 0x00000024, 0x0100100f,
+            0x00000000, 0x00000000, 0x00000000, 0x00000014,
+            0x00000002, 0x08001032, 0x00000004, 0x00000000, 0x00000001};
+        n = ar_prm_vote(b, sizeof b, 7, 0x24, AR_HW_MACRO, 1);
+        GOLDEN(b, n, core_on);
+        static const uint32_t core_off[] = {
+            0x00003c60, 0x00000302, 0x00000007, 0x00000002, 0x00000025, 0x01001010,
+            0x00000000, 0x00000000, 0x00000000, 0x00000014,
+            0x00000002, 0x08001032, 0x00000004, 0x00000000, 0x00000001};
+        n = ar_prm_vote(b, sizeof b, 7, 0x25, AR_HW_MACRO, 0);
+        GOLDEN(b, n, core_off);
+        /* The map of boston's period buffer at 0x8bf00000 as the DSP takes it: the stream index of 0x1801 in the upper word. */
+        n = ar_map(b, sizeof b, 0x2001, 0x26, 0x8bf00000ull | (uint64_t)(0x1801 & 0xf) << 32, 0x10000);
+        CHECK(n == 60 && le32(b + 32) == 0x8bf00000u && le32(b + 36) == 1 && le32(b + 40) == 0x10000);
+        /* a port that does not name its LPAIF block means LPAIF 0, as asteroids wrote it */
+        const ArI2s old = {.intf = AR_I2S_PRIMARY, .lines = AR_I2S_SD1};
+        CHECK(old.lpaif == AR_LPAIF);
+#undef GOLDEN
+    }
+
+    /* ---- the test tone (BostonTone.h) ---- */
+    {
+        CHECK(boston_tone_amplitude(0) == 32767 && boston_tone_amplitude(6) == 16422 && boston_tone_amplitude(20) == 3276);
+        CHECK(boston_tone_amplitude(30) == 1036 && boston_tone_amplitude(40) == 327 && boston_tone_amplitude(120) == 0);
+        for (unsigned db = 1; db < 120; ++db) CHECK(boston_tone_amplitude(db) <= boston_tone_amplitude(db - 1));
+        static int16_t pcm[480 * 2];
+        const int32_t amplitude = boston_tone_amplitude(30), limit = boston_tone_amplitude(30);
+        const uint64_t length = 150 * 480;   /* 1.5 s */
+        int32_t peak = 0;
+        uint32_t clamped = 0;
+        for (uint64_t period = 0; period < 160; ++period) {
+            clamped += boston_tone_fill(pcm, 480, period * 480, length, 960, amplitude, limit, &peak);
+            for (unsigned i = 0; i < 480; ++i) {
+                const uint64_t k = period * 480 + i;
+                CHECK(pcm[2 * i] == pcm[2 * i + 1]);
+                CHECK(pcm[2 * i] <= limit && pcm[2 * i] >= -limit);
+                if (k >= length) CHECK(pcm[2 * i] == 0);                                 /* silence after the tone */
+                if (k == 0 || k == length - 1) CHECK(pcm[2 * i] == 0);                   /* the fades start and end at zero */
+                if (k < 960 && k > 0) CHECK(abs(pcm[2 * i]) <= (int)(limit * k / 960 + 1));
+            }
+        }
+        CHECK(clamped == 0 && peak > 1000 && peak <= 1036);                               /* -30 dBFS: the limiter never acts */
+        /* a level louder than the limiter: every sample still within it, and counted */
+        peak = 0;
+        clamped = boston_tone_fill(pcm, 480, 4800, length, 960, boston_tone_amplitude(6), limit, &peak);
+        CHECK(clamped > 0 && peak == limit);
+        for (unsigned i = 0; i < 960; ++i) CHECK(pcm[i] <= limit && pcm[i] >= -limit);
+        /* one 750 Hz cycle is 64 samples: the waveform repeats */
+        boston_tone_fill(pcm, 480, 9600, length, 0, amplitude, limit, NULL);
+        for (unsigned i = 0; i + 64 < 480; ++i) CHECK(pcm[2 * i] == pcm[2 * (i + 64)]);
+    }
 
     printf("PASS audioreach: %u checks\n", checks);
     return 0;

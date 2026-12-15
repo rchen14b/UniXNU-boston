@@ -1,0 +1,49 @@
+--- a/drivers/Adreno740/NativeAdrenoMemory.cpp	2026-12-14 18:08:41
++++ b/drivers/Adreno740/NativeAdrenoMemory.cpp	2026-12-14 18:08:48
+@@ -154,6 +154,21 @@
+         else spans_[span_count_++]={offset,physical,4096};
+     }
+     return kIOReturnSuccess;
++}
++/* boston: a pool grant in more than one run, from a pool that is not kernel-managed DRAM (boston's reserved range at 0x8b8b00000),
++ * must not back a client BO. Its view (NativeAdrenoPoolView) is then a physical descriptor of several ranges, whose device pager is
++ * not contiguous: the client's pages are entered one by one by vm_fault (PMAP_ENTER_OPTIONS with no cache flags), and for a page the
++ * pmap does not manage the PTE takes pmap_cache_attributes() = VM_WIMG_IO, Device memory, whatever cache mode the mapping asked for
++ * (a single run is block-mapped with the object's mode, write-combined). Turnip's memcpy of constants into such a command stream then
++ * takes an alignment fault (SpringBoard 2026-12-14: tu_emit_consts, str x6,[x3],#8 at a 4-byte-aligned address, ESR 0x92000061).
++ * Such a grant goes back and the VM's pages, whose attribute the pmap does set, take its place. [0]: grants refused so. */
++extern "C" boolean_t pmap_valid_address(uint64_t physical);
++extern "C" {volatile uint32_t native_adreno_pool_split_refused[1];}
++static bool splitDeviceGrant(const NativeAdrenoPoolGrant *grant)
++{
++    if(!grant || grant->count<2 || pmap_valid_address(grant->runs[0].physical))return false;
++    __atomic_fetch_add(&native_adreno_pool_split_refused[0],1u,__ATOMIC_RELAXED);
++    return true;
+ }
+ /* The grant's runs as spans, each below `limit`. */
+ IOReturn NativeAdrenoMemory::takeRuns(const NativeAdrenoPoolGrant *grant,size_t bytes,uint64_t limit)
+@@ -295,9 +310,12 @@
+     if(bits) {
+         NativeAdrenoPoolGrant *grant=nullptr;
+         if(NativeAdrenoPoolAllocate(bytes,UINT64_C(1)<<bits,write_combined,&grant)==kIOReturnSuccess) {
+-            out->grant=grant;out->bytes=bytes;out->write_combined=write_combined;out->cleaned=true;
+-            out->made=out->wired=mach_absolute_time();
+-            return kIOReturnSuccess;
++            if(splitDeviceGrant(grant)) {NativeAdrenoPoolRelease(grant);grant=nullptr;}   /* boston: the VM's pages below instead */
++            else {
++                out->grant=grant;out->bytes=bytes;out->write_combined=write_combined;out->cleaned=true;
++                out->made=out->wired=mach_absolute_time();
++                return kIOReturnSuccess;
++            }
+         }
+     }
+     uint64_t made=0,wired=0;
+@@ -350,7 +368,7 @@
+     if(grant_) {
+         /* Pool pages: the grant's runs are the spans. A grant that does not fit this client's physical limit after all (it was
+          * prepared for another width) goes back and the VM's pages take its place. */
+-        const IOReturn taken=takeRuns(grant_,bytes,UINT64_C(1)<<bits);
++        const IOReturn taken=splitDeviceGrant(grant_)?kIOReturnUnsupported:takeRuns(grant_,bytes,UINT64_C(1)<<bits);   /* boston */
+         if(taken!=kIOReturnSuccess) {
+             if(spans_)IODeleteData(spans_,NativeAdrenoPhysicalSpan,span_capacity_);
+             spans_=nullptr;span_count_=span_capacity_=0;

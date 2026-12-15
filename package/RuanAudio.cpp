@@ -305,7 +305,8 @@ bool dataPath() {
     if ((rc = command(b, ar_open_codec_rx_device(b, sizeof b, kPort, ++gDsp.token), AR_OP_GRAPH_OPEN))) {fail(54, rc); return false;}
     if ((rc = command(b, ar_config_codec_rx_device(b, sizeof b, kPort, ++gDsp.token, &f, kRx1, 3), AR_OP_SET_CFG))) {fail(55, rc); return false;}
     if ((rc = command(b, ar_open_playback_stream_to(b, sizeof b, kPort, ++gDsp.token, AR_IID_SPEAKER_DMA), AR_OP_GRAPH_OPEN))) {fail(56, rc); return false;}
-    if ((rc = command(b, ar_config_playback_stream(b, sizeof b, kPort, ++gDsp.token, &f), AR_OP_SET_CFG))) {fail(56, rc); return false;}
+    // boston: ShengAudioReach now takes the device format apart (UniXNU-asteroids); ruan's codec DMA device runs the stream's format
+    if ((rc = command(b, ar_config_playback_stream(b, sizeof b, kPort, ++gDsp.token, &f, &f), AR_OP_SET_CFG))) {fail(56, rc); return false;}
     if ((rc = command(b, ar_config_playback_shmem(b, sizeof b, kPort, ++gDsp.token, &f), AR_OP_SET_CFG))) {fail(56, rc); return false;}
     stage(56);
     bool ok = true;
