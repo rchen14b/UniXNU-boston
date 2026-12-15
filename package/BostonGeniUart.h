@@ -81,6 +81,14 @@ bool boston_bt_geni_is_open(void);
 /* SE_GENI_IOS: bit 0 = RX line level, bit 1 = CTS line level (1 = deasserted: the controller is not ready). */
 uint32_t boston_bt_geni_ios(void);
 void boston_bt_geni_stats(struct boston_bt_uart_stats *stats);
+/* Milestone 5 (package/BostonBtHost.cpp, optional SPI 0x166 assist): clears every M and S interrupt status bit, so the SE's level
+ * interrupt line drops before the caller unmasks it again. Only between transfers (no TX in flight): boston_bt_geni_write waits
+ * for M_CMD_DONE in the same registers. Line errors and RX FIFO overruns seen here are counted as boston_bt_geni_read counts them.
+ * Returns the M status (high half: bits 31:16 of S) seen, for a storm check; 0 when the engine is closed. Received data stays in
+ * the RX FIFO (its watermark bits set again while it is above the watermark). */
+uint32_t boston_bt_geni_irq_ack(void);
+/* Words in the RX FIFO now (0 when the engine is closed). */
+uint32_t boston_bt_geni_rx_words(void);
 /* The reason of the last failure, for the log. */
 const char *boston_bt_geni_error(void);
 

@@ -234,6 +234,68 @@ int boston_bt_fw_nvm_edit(uint8_t *file, size_t size, unsigned baud_index, uint8
 	return walk(file, size, baud_index, baud_code, 1, report);
 }
 
+/* Tag 2 in one type-2 set at file[start, start + length): with apply = 0 only counts, else writes the address (LSB first). */
+static int bdaddr_set(uint8_t *file, size_t start, size_t length, const uint8_t address[6], int apply, unsigned *found, int *first)
+{
+	size_t at = 0;
+	while (at + 12 <= length) {
+		const uint8_t *h = file + start + at;
+		const uint16_t tag = le16(h), tag_len = le16(h + 2);
+		if (tag_len > length - at - 12) return BOSTON_BT_FW_LENGTH;
+		if (tag == 2 && tag_len == 6) {
+			uint8_t *data = file + start + at + 12;
+			if (*first < 0) *first = (int)(start + at + 12);
+			(*found)++;
+			if (apply)
+				for (unsigned i = 0; i < 6; i++) data[i] = address[5 - i];
+		}
+		at += 12u + tag_len;
+	}
+	return BOSTON_BT_FW_OK;
+}
+
+static int bdaddr_walk(uint8_t *file, size_t size, const uint8_t address[6], int apply, unsigned *found, int *first)
+{
+	*found = 0;
+	*first = -1;
+	if (!file || size < 4) return BOSTON_BT_FW_SHORT;
+	const uint32_t type_len = le32(file), type = type_len & 0xffu, length = type_len >> 8;
+	if (length > size - 4) return BOSTON_BT_FW_LENGTH;
+	int rc = BOSTON_BT_FW_OK;
+	if (type == BOSTON_BT_TLV_NVM) {
+		rc = bdaddr_set(file, 4, length, address, apply, found, first);
+	} else if (type == BOSTON_BT_TLV_NVM_SETS) {
+		size_t at = 4;
+		const size_t end = 4u + length;
+		while (!rc && at + 4 <= end) {
+			const uint32_t inner = le32(file + at), inner_length = inner >> 8;
+			if (inner_length > end - at - 4) return BOSTON_BT_FW_LENGTH;
+			if ((inner & 0xffu) == BOSTON_BT_TLV_NVM) rc = bdaddr_set(file, at + 4, inner_length, address, apply, found, first);
+			at += 4u + inner_length;
+		}
+	} else {
+		return BOSTON_BT_FW_TYPE;
+	}
+	if (rc) return rc;
+	return *found ? BOSTON_BT_FW_OK : BOSTON_BT_FW_NO_TAG2;
+}
+
+int boston_bt_fw_nvm_set_bdaddr(uint8_t *file, size_t size, const uint8_t address[6], unsigned *written, int *offset)
+{
+	unsigned found = 0;
+	int first = -1;
+	if (written) *written = 0;
+	if (offset) *offset = -1;
+	if (!address) return BOSTON_BT_FW_SHORT;
+	int rc = bdaddr_walk(file, size, address, 0, &found, &first);
+	if (!rc) rc = bdaddr_walk(file, size, address, 1, &found, &first);
+	if (!rc) {
+		if (written) *written = found;
+		if (offset) *offset = first;
+	}
+	return rc;
+}
+
 const char *boston_bt_fw_error(int code)
 {
 	switch (code) {
@@ -245,6 +307,7 @@ const char *boston_bt_fw_error(int code)
 	case BOSTON_BT_FW_BAUD: return "tag 17 has no baud code where expected";
 	case BOSTON_BT_FW_REPORT: return "too many changes";
 	case BOSTON_BT_FW_UNKNOWN: return "unknown controller or download mode";
+	case BOSTON_BT_FW_NO_TAG2: return "no 6-byte BD address tag (2)";
 	default: return "?";
 	}
 }

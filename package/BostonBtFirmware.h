@@ -57,6 +57,7 @@ enum {
 	BOSTON_BT_FW_BAUD = -5,         /* tag 17 is too short for the baud byte, or that byte is not a baud code (wrong layout) */
 	BOSTON_BT_FW_REPORT = -6,       /* more changes than the report holds */
 	BOSTON_BT_FW_UNKNOWN = -7,      /* no rule for this controller / a download mode this file does not know */
+	BOSTON_BT_FW_NO_TAG2 = -8,      /* no 6-byte BD address tag (2) in any type-2 set */
 };
 
 struct boston_bt_fw_choice {
@@ -109,6 +110,14 @@ struct boston_bt_nvm_report {
  * byte 0 &= 0x7f (software in-band sleep off), tag 17 byte baud_index = baud_code, tag 27 byte 0 &= 0xfe (deep sleep off). The
  * whole file is checked first; on an error nothing is changed. 0, or a negative BOSTON_BT_FW_* code. */
 int boston_bt_fw_nvm_edit(uint8_t *file, size_t size, unsigned baud_index, uint8_t baud_code, struct boston_bt_nvm_report *report);
+
+/* Milestone 5: writes the controller's BD address into NVM tag 2 of every type-2 set (bare, or in a type-4 wrapper), as the stock
+ * HAL does (ReadTlvInfo, TAG_NUM_2), so the address survives the HCI_Reset that iOS's bluetoothd sends. address is most
+ * significant octet first (as displayed); the tag holds it least significant octet first, the HCI byte order (apnv11.bin's default
+ * 39:80:12:74:08:00 is stored "00 08 74 12 80 39" at file offset 20; Linux btqca reads the tag into a bdaddr_t). The whole file is
+ * checked first; on an error nothing changes. 0 and *offset = the file offset of the first tag 2's data (*written = tags set), or
+ * BOSTON_BT_FW_NO_TAG2 / _SHORT / _TYPE / _LENGTH. */
+int boston_bt_fw_nvm_set_bdaddr(uint8_t *file, size_t size, const uint8_t address[6], unsigned *written, int *offset);
 
 const char *boston_bt_fw_error(int code);
 

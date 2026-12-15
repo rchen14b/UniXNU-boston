@@ -121,3 +121,5 @@ sm7435-smp-secondary.patch
 8796-boston-sandbox-grant-any.patch
 # boston: thread_selfusage (482) past the syscall filter: iOS 16 backboardd is SIGKILLed on it once Metal opens
 8796-boston-syscall-thread-selfusage.patch
+# boston Bluetooth milestone 5: boston-bt=5 shows the addon's bluetooth-lib over /usr/lib and bluetooth-bin over /usr/sbin
+8796-boston-bluetooth-runtime.patch

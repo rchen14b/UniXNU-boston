@@ -912,3 +912,24 @@ boston_bt_geni_stats(struct boston_bt_uart_stats *stats)
 {
 	*stats = uart.stats;
 }
+
+uint32_t
+boston_bt_geni_irq_ack(void)
+{
+	if (!uart.open || !clk.on) return 0;
+	const uint32_t m = srd(GENI_M_IRQ_STATUS), s = srd(GENI_S_IRQ_STATUS);
+	if (s & (S_LINE_ERRORS | S_RX_FIFO_WR_ERR)) {
+		if (s & S_LINE_ERRORS) uart.stats.line_errors++;
+		if (s & S_RX_FIFO_WR_ERR) uart.stats.rx_overruns++;
+		uart.stats.last_s_irq = s;
+	}
+	if (m) swr(GENI_M_IRQ_CLEAR, m);
+	if (s) swr(GENI_S_IRQ_CLEAR, s);
+	return (m & 0xffffu) | (s & 0xffff0000u);
+}
+
+uint32_t
+boston_bt_geni_rx_words(void)
+{
+	return uart.open && clk.on ? (srd(GENI_RX_FIFO_STATUS) & RX_FIFO_WC) : 0;
+}

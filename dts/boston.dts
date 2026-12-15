@@ -51,3 +51,20 @@
 &cpu5 { /delete-property/ unixnu,cluster-type; };
 &cpu6 { /delete-property/ unixnu,cluster-type; };
 &cpu7 { /delete-property/ unixnu,cluster-type; };
+
+/*
+ * Bluetooth (milestone 5, package/BostonBtHost.cpp): the ADT node iOS 16's bluetoothd opens. ArmDTPlatform publishes it as the
+ * "bluetooth" nub; BostonBtHost.cpp writes local-mac-address (and /chosen/mac-address-bluetooth0) and the line's real
+ * transport-speed into it at run time (boston-bt=5). transport-encoding 1 = H4 over UART.SK (com.apple.uart.sk.bluetooth).
+ * No reg/interrupts: the kernel driver maps QUP1 SE5 itself, so this node adds nothing to the arm-io window.
+ */
+/ {
+    bluetooth {
+        device_type = "bluetooth";
+        compatible = "qcom,wcn3988-bt";
+        unixnu,adt-name = "bluetooth";
+        transport-encoding = <1>;
+        transport-speed = <115200>;
+        status = "okay";
+    };
+};

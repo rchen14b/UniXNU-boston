@@ -24,6 +24,10 @@
  *               administered BD address (0xFC14) read back (0x1009), a 10 s passive LE scan that counts advertising reports and
  *               distinct addresses (counts only), scan off, everything off. `bt firmware 3m` first moves the line to 3000000 baud
  *               (0xFC48, SE clock 48 MHz); `keep` leaves the controller up (until `bt off`).
+ *   bt host     milestone 5 (package/BostonBtHost.cpp): iOS's own bluetoothd takes the controller. `bt firmware`'s bring-up without
+ *               the scan (plus the BD address in NVM tag 2, so bluetoothd's HCI_Reset keeps it), the controller left up, then the
+ *               UART.SK transport (com.apple.uart.sk.bluetooth, kern.qbt_power_on for BlueTool) moves H4 packets until `bt off`.
+ *               `bt host 3m` runs the line at 3000000. boston-bt=5 starts it at boot.
  *   bt off      off pulse if the UART is up, engine stopped, pins restored, Bluetooth's rail votes dropped, clocks off.
  *   bt          one status line.
  * Detail: printf "boston bt: ..." and the last 128 lines through boston_bt_log (USB `bt.log`).
@@ -49,6 +53,7 @@
 #include <stdarg.h>
 #include <string.h>
 #include "BostonBtFirmware.h"
+#include "BostonBtHost.h"
 #include "BostonGeniUart.h"
 #include "BostonPartFile.h"
 #include "BostonRpmhVote.h"
@@ -100,10 +105,10 @@ constexpr uint16_t kOpSetEventMask = 0x0c01, kOpReadBdAddr = 0x1009, kOpLeSetEve
 constexpr uint8_t kEvLeMeta = 0x3e, kEvHardwareError = 0x10, kLeAdvReport = 0x02;
 constexpr unsigned kScanMs = 10000;
 
-enum Stage : unsigned { kNone = 0, kSurvey = 1, kClocks = 2, kVersion = 3, kFirmware = 4, kOff = 5 };
+enum Stage : unsigned { kNone = 0, kSurvey = 1, kClocks = 2, kVersion = 3, kFirmware = 4, kOff = 5, kHost = 6 };
 const char *stageName(unsigned s) {
-    static const char *const names[] = {"none", "survey", "clocks", "version", "firmware", "off"};
-    return s < 6 ? names[s] : "?";
+    static const char *const names[] = {"none", "survey", "clocks", "version", "firmware", "off", "host"};
+    return s < 7 ? names[s] : "?";
 }
 // Stage options (bits above the stage number in the thread parameter).
 constexpr uintptr_t kOptKeep = 0x100, kOpt3m = 0x200;
@@ -1166,7 +1171,13 @@ int leScan(char *why, size_t whySize) {
     return 0;
 }
 
-int stageFirmware(bool keep, bool fast) {
+// Milestone 5: the label kern.qbt_firmware and BlueTool's reply carry (stock HAL name, rampatch, patched LMP subversion).
+char gHostLabel[64];
+bool gHostFast;
+
+// host: milestone 5's bring-up for bluetoothd (BostonBtHost.cpp): the same steps without the LE scan, the BD address also written
+// into NVM tag 2 (bluetoothd's own HCI_Reset must not bring back the NVM's default address), and the controller left up.
+int stageFirmware(bool keep, bool fast, bool host = false) {
     int rc;
     BringUp b;
     Event e;
@@ -1175,6 +1186,7 @@ int stageFirmware(bool keep, bool fast) {
     uint8_t *patch = nullptr, *nvm = nullptr;
     const uint32_t wantBaud = fast ? 3000000u : 115200u;
 
+    gHostLabel[0] = 0;
     memset(&gFw, 0, sizeof gFw);
     gFw.baud = 115200;
     if (!boston_bt_geni_map() || !mapTlmm()) {snprintf(gResult, sizeof gResult, "firmware: mapping failed"); return -ENOMEM;}
@@ -1233,6 +1245,13 @@ int stageFirmware(bool keep, bool fast) {
             note("nvm: +%u tag %u byte %u: %02x -> %02x (%s)", r.change[i].offset, r.change[i].tag, r.change[i].index, r.change[i].before,
                 r.change[i].after, r.change[i].tag == 27 ? "deep sleep off" : r.change[i].index ? "UART baud code" : "in-band sleep off");
         if (r.tag27_offset < 0) note("nvm: no deep sleep tag (27): the controller's default applies");
+        if (host) {
+            unsigned written = 0;
+            int at = -1;
+            const int t2 = boston_bt_fw_nvm_set_bdaddr(nvm, gFw.nvmSize, gFw.address, &written, &at);
+            if (t2) note("nvm: BD address not put into tag 2 (%s): 0xfc14 alone sets it", boston_bt_fw_error(t2));
+            else note("nvm: +%d tag 2 (BD address) = the derived address, least significant octet first (%u set(s))", at, written);
+        }
     }
 
     // 5. Rampatch, 10 ms, NVM (btqca's order).
@@ -1259,10 +1278,16 @@ int stageFirmware(bool keep, bool fast) {
     rc = setAddress(why, sizeof why);
     if (rc) {failure = "bd address"; goto out;}
 
-    // 8. 10 s of passive LE scanning.
-    snprintf(gPhase, sizeof gPhase, "scan");
-    rc = leScan(why, sizeof why);
-    if (rc) {failure = "le scan"; goto out;}
+    // 8. 10 s of passive LE scanning (not for bluetoothd: it starts from here).
+    if (!host) {
+        snprintf(gPhase, sizeof gPhase, "scan");
+        rc = leScan(why, sizeof why);
+        if (rc) {failure = "le scan"; goto out;}
+    } else {
+        drainUnsolicited("rx after the address");
+        snprintf(gHostLabel, sizeof gHostLabel, "%s %s lmp %u/%#06x", gChoice.name, gChoice.patch, gFw.patched.lmpVersion,
+            gFw.patched.lmpSubversion);
+    }
     noteUartStats();
     rc = 0;
 
@@ -1279,7 +1304,11 @@ out:
     else {gKept = true; note("keep: the controller stays up at %u baud until `bt off`", gFw.baud);}
     gPhase[0] = 0;
     const char *end = stayOn ? "left ON (bt off)" : "powered off";
-    if (!failure) {
+    if (!failure && host) {
+        snprintf(gResult, sizeof gResult, "host bring-up: %s %s+%s (%s) at %u%s, ibs off, address in NVM tag 2 and 0xfc14, read back ok; "
+            "lmp %u/%#06x; %s for bluetoothd", gChoice.name, gChoice.patch, gChoice.nvm, gFw.partition, gFw.baud,
+            gFw.baudFellBack ? " (3m refused)" : "", gFw.patched.lmpVersion, gFw.patched.lmpSubversion, end);
+    } else if (!failure) {
         snprintf(gResult, sizeof gResult, "firmware: %s %s+%s (%s) at %u%s, ibs off: patch %u seg %u ms, nvm %u seg; reset 0; lmp %u/%#06x; "
             "bdaddr ok; scan %us: %u reports, %u%s addresses; %s", gChoice.name, gChoice.patch, gChoice.nvm, gFw.partition, gFw.baud,
             gFw.baudFellBack ? " (3m refused)" : "", gFw.patchSegments, gFw.patchMs, gFw.nvmSegments, gFw.patched.lmpVersion,
@@ -1292,6 +1321,55 @@ out:
         snprintf(gResult, sizeof gResult, "firmware: FAILED at %s (%d)%s%.150s; %s %s+%s at %u; %s", failure, rc, why[0] ? ": " : "", why,
             gChoiceRc ? "no rule" : gChoice.name, gChoiceRc ? "?" : gChoice.patch, gChoiceRc ? "?" : gChoice.nvm, gFw.baud, end);
     }
+    return rc;
+}
+
+// ---- milestone 5: the host stage (BostonBtHost.cpp runs the loop; these are its hooks into the bring-up above) ------------------
+
+int hostPowerOn(void *, char *firmware, size_t size, uint32_t *baud) {
+    int rc = stageFirmware(true, gHostFast, true);
+    if (!rc && !gKept) rc = -EIO;   // e.g. `bt off` right at the end: it is down again
+    snprintf(firmware, size, "%s", rc ? "none" : gHostLabel);
+    *baud = gFw.baud;
+    return rc;
+}
+void hostPowerOff(void *) {powerDown(true);}
+bool hostAborted(void *) {return aborted();}
+void hostNote(void *, const char *line) {note("%s", line);}
+void hostPhase(void *, const char *text) {strlcpy(gPhase, text, sizeof gPhase);}
+
+// The rampatch and NVM come from the bluetooth partition: at boot (boston-bt=5) wait, at most 120 s, until the UFS driver answers
+// for bluetooth_a or bluetooth_b (ENXIO = not ready yet).
+void waitForFirmwarePartition() {
+    char list[16];
+    for (unsigned s = 0; s < 120 && !aborted(); s++) {
+        if (boston_part_file_list("bluetooth_a", "image", list, sizeof list) != ENXIO ||
+            boston_part_file_list("bluetooth_b", "image", list, sizeof list) != ENXIO) {
+            if (s) note("host: the bluetooth partition answers after %u s", s);
+            return;
+        }
+        if (!s) note("host: waiting for the UFS driver (bluetooth_a/_b not readable yet)");
+        IOSleep(1000);
+    }
+}
+
+int stageHost(bool fast) {
+    if (!boston_bt_geni_map() || !mapTlmm()) {snprintf(gResult, sizeof gResult, "host: mapping failed"); return -ENOMEM;}
+    if (gPinsMuxed || gRailsOn || boston_bt_geni_clocks_are_on()) {note("host: powering down what an earlier stage left on"); powerDown(true);}
+    gHostFast = fast;
+    boston_bt_host_link link = {};
+    link.power_on = hostPowerOn;
+    link.power_off = hostPowerOff;
+    link.aborted = hostAborted;
+    link.note = hostNote;
+    link.phase = hostPhase;
+    const bool fromId = deriveAddress(link.address);
+    note("host: BD address from %s", fromId ? "a hash of /chosen/unique-chip-id" : "the constant (no chip id)");
+    link.speed = fast ? 3000000u : 115200u;
+    waitForFirmwarePartition();
+    char result[sizeof gResult];
+    const int rc = boston_bt_host_run(&link, result, sizeof result);
+    snprintf(gResult, sizeof gResult, "%s", result);
     return rc;
 }
 
@@ -1329,6 +1407,7 @@ void worker(void *parameter, wait_result_t) {
     case kVersion: rc = stageVersion(keep); break;
     case kFirmware: rc = stageFirmware(keep, fast); break;
     case kOff: rc = stageOff(); break;
+    case kHost: rc = stageHost(fast); break;
     default: break;
     }
     gLastStage = stage;
@@ -1380,6 +1459,13 @@ extern "C" const char *boston_bt_status_str(void) {
     char phase[sizeof gPhase];
     memcpy(phase, gPhase, sizeof phase);   // the stage thread may be rewriting it: copy, then terminate
     phase[sizeof phase - 1] = 0;
+    if (busy == kHost) {   // milestone 5: the transport's counters instead of the last stage's result
+        char host[200];
+        boston_bt_host_status(host, sizeof host);
+        snprintf(line, sizeof line, "running host (%s) | power: clocks %s, pins %s, rails %x | %s", phase,
+            boston_bt_geni_clocks_are_on() ? "on" : "off", gPinsMuxed ? "uart" : "gpio", gRailsOn, host);
+        return line;
+    }
     snprintf(line, sizeof line, "%s%s%s%s%s | power: clocks %s, pins %s, rails %x%s | last %s rc %d: %s", busy ? "running " : "idle",
         busy ? stageName(busy) : "", busy && phase[0] ? " (" : "", busy ? phase : "", busy && phase[0] ? ")" : "",
         boston_bt_geni_clocks_are_on() ? "on" : "off", gPinsMuxed ? "uart" : "gpio", gRailsOn, gKept ? " (kept)" : "",
@@ -1413,11 +1499,12 @@ extern "C" int boston_bt_command(const char *args, char *out, size_t size) {
     else if (wordIs(word, n, "version")) stage = kVersion;
     else if (wordIs(word, n, "firmware")) stage = kFirmware;
     else if (wordIs(word, n, "off")) stage = kOff;
-    // keep: version and firmware; 3m: firmware only
+    else if (wordIs(word, n, "host")) stage = kHost;
+    // keep: version and firmware; 3m: firmware and host
     if (stage == kNone || !optionsOk || ((options & kOptKeep) && stage != kVersion && stage != kFirmware) ||
-        ((options & kOpt3m) && stage != kFirmware)) {
-        snprintf(out, size, "[usb] BT: usage: bt [status|survey|clocks|version [keep]|firmware [3m] [keep]|off]; detail in bt.log / "
-            "dmesg \"boston bt:\"\r\n");
+        ((options & kOpt3m) && stage != kFirmware && stage != kHost)) {
+        snprintf(out, size, "[usb] BT: usage: bt [status|survey|clocks|version [keep]|firmware [3m] [keep]|host [3m]|off]; detail in "
+            "bt.log / dmesg \"boston bt:\"\r\n");
         return -EINVAL;
     }
     const unsigned busy = __atomic_load_n(&gBusy, __ATOMIC_ACQUIRE);
@@ -1437,20 +1524,24 @@ extern "C" int boston_bt_command(const char *args, char *out, size_t size) {
     }
     snprintf(out, size, "[usb] BT: %s%s%s started; `bt` for the result%s, bt.log for detail\r\n", stageName(stage),
         (options & kOpt3m) ? " 3m" : "", (options & kOptKeep) ? " keep" : "",
-        stage == kFirmware ? " (about 35 s at 115200, 15 s with 3m)" : "");
+        stage == kFirmware ? " (about 35 s at 115200, 15 s with 3m)" :
+        stage == kHost ? " (bring-up about 25 s at 115200, 5 s with 3m; then it serves bluetoothd until `bt off`)" : "");
     return 0;
 }
 
-// BostonInput.c: boston-bt=N runs stage N (1 survey, 2 clocks, 3 version, 4 firmware) once, boston-bt-delay seconds (default 20)
-// after init; boston-bt-3m=1 makes stage 4 use 3000000 baud.
+// BostonInput.c: boston-bt=N runs milestone N once, boston-bt-delay seconds after init: 1 survey, 2 clocks, 3 version, 4 firmware
+// (default delay 20 s), 5 host = iOS's bluetoothd takes the controller (default delay 5 s; it waits for the UFS by itself);
+// boston-bt-3m=1 makes 4 and 5 use 3000000 baud.
 extern "C" void boston_bt_init(void) {
     unsigned mode = 0, delay = 20, fast = 0;
     PE_parse_boot_argn("boston-bt", &mode, sizeof(mode));
+    if (mode == 5) delay = 5;
     PE_parse_boot_argn("boston-bt-delay", &delay, sizeof(delay));
     PE_parse_boot_argn("boston-bt-3m", &fast, sizeof(fast));
-    if (mode < kSurvey || mode > kFirmware) return;
+    if (mode < kSurvey || mode > 5) return;
+    const unsigned stage = mode == 5 ? (unsigned)kHost : mode;
     if (delay > 600) delay = 600;
-    const uintptr_t options = mode == kFirmware && fast ? kOpt3m : 0;
-    printf("boston bt: boston-bt=%u: stage %s%s in %u s\n", mode, stageName(mode), options ? " 3m" : "", delay);
-    if (!start(mode, options, delay)) printf("boston bt: could not start the boot stage\n");
+    const uintptr_t options = (stage == kFirmware || stage == kHost) && fast ? kOpt3m : 0;
+    printf("boston bt: boston-bt=%u: stage %s%s in %u s\n", mode, stageName(stage), options ? " 3m" : "", delay);
+    if (!start(stage, options, delay)) printf("boston bt: could not start the boot stage\n");
 }

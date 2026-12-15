@@ -1,0 +1,53 @@
+boston Bluetooth milestone 5: with boston-bt=5 (and gpu-addon=1, which runs native_gpu_addon_prepare), read-only unions of the
+addon's /private/var/ngpu/bluetooth-lib over /usr/lib and /private/var/ngpu/bluetooth-bin over /usr/sbin (the sheng
+sheng-bluetooth-runtime.patch idea for xnu-12377, re-done for 8796). They hold the renoir-patched 20H392 bluetoothd, the BlueTool
+replacement and RenoirBTType0.dylib (scripts/build-bluetooth-ios16.py), so the unchanged jobs of the signed launchd cache start them
+at their original paths with their own sandbox profiles. iOS 16's launchd imports jobs only from /System/Library/xpc/launchd.plist
+(the launchd_cache_loader boot task), never from the daemons/ overlay over /System/Library/LaunchDaemons; that is why the GPU addon's
+com.apple.bluetoothd.plist "shadow" never started adrenoprobed and the stock bluetoothd kept relaunching every 10 s.
+The library view goes first and the executables are shown only when it is complete, so a missing library never leaves a bluetoothd
+that cannot load. boston-bt-union=0 skips both. Status: boston_bt_runtime_stage/status[2] and one printf line.
+
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7452,6 +7452,9 @@
+ 	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+ 	native_ls_store_status = removed;
+ }
++/* boston Bluetooth runtime unions (below): stage/status of /usr/lib and /usr/sbin, as native_gpu_addon_mount reports them. */
++volatile int boston_bt_runtime_stage[2] = {0, 0};
++volatile int boston_bt_runtime_status[2] = {-1, -1};
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -7479,6 +7482,29 @@
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/assets/J120.HEIC",
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
++	/* boston Bluetooth milestone 5 (package/BostonBtHost.cpp, scripts/build-bluetooth-ios16.py): with boston-bt=5 the addon's
++	 * bluetooth-lib (the type-0 capability library the patched bluetoothd loads) is shown over /usr/lib and bluetooth-bin (that
++	 * bluetoothd and the BlueTool replacement) over /usr/sbin, at the original paths. The unchanged jobs of the signed launchd
++	 * cache (com.apple.bluetoothd, com.apple.BlueTool) then start them with their own sandbox profiles; iOS 16's launchd reads only
++	 * that cache, never the daemons/ overlay above. Read-only unions: every other name still comes from the sealed volume, and the
++	 * executables pass AMFI only through the owner trust module. The library goes first: bluetoothd cannot start without it, so the
++	 * executables are shown only when the library view is complete (stage 5). boston-bt-union=0 skips both. */
++	{
++		uint32_t boston_bt = 0, boston_bt_union = 1;
++		(void)PE_parse_boot_argn("boston-bt-union", &boston_bt_union, sizeof(boston_bt_union));
++		if (PE_parse_boot_argn("boston-bt", &boston_bt, sizeof(boston_bt)) && boston_bt == 5 && boston_bt_union) {
++			static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";
++			static const char bt_bin_source[] = "/private/var/ngpu/bluetooth-bin", bt_bin_point[] = "/usr/sbin";
++			native_gpu_addon_mount(p, scratch, 0x600, bt_lib_source, sizeof(bt_lib_source), bt_lib_point, sizeof(bt_lib_point),
++			    "/usr/lib/dyld", "/usr/lib/RenoirBTType0.dylib", &boston_bt_runtime_stage[0], &boston_bt_runtime_status[0]);
++			if (boston_bt_runtime_stage[0] == 5 && !boston_bt_runtime_status[0]) {
++				native_gpu_addon_mount(p, scratch, 0x600, bt_bin_source, sizeof(bt_bin_source), bt_bin_point, sizeof(bt_bin_point),
++				    "/usr/sbin/notifyd", "/usr/sbin/BostonBluetooth.runtime", &boston_bt_runtime_stage[1], &boston_bt_runtime_status[1]);
++			}
++			printf("boston bt: runtime unions: /usr/lib stage %d status %d, /usr/sbin stage %d status %d (5/0 = shown)\n",
++			    boston_bt_runtime_stage[0], boston_bt_runtime_status[0], boston_bt_runtime_stage[1], boston_bt_runtime_status[1]);
++		}
++	}
+ 	native_cryptex_os_view(p, scratch);
+ 	native_gestalt_cache_drop(p, scratch);
+ 	native_ls_store_drop(p, scratch);

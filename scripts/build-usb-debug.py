@@ -157,6 +157,14 @@ bt_objs = [compile_cxx(SOURCE.parent / 'BostonBluetooth.cpp', OUT / 'BostonBluet
            compile_c(SOURCE.parent / 'BostonRpmhVote.c', OUT / 'BostonRpmhVote.o', HAKIOS_C + ['-Wno-sign-conversion']),
            compile_c(SOURCE.parent / 'BostonBtFirmware.c', OUT / 'BostonBtFirmware.o', HAKIOS_C + ['-Wno-sign-conversion']),
            compile_c(SOURCE.parent / 'BostonPartFile.c', OUT / 'BostonPartFile.o', HAKIOS_C + ['-Wno-sign-conversion'])]
+# boston: Bluetooth milestone 5, iOS's own bluetoothd (USB `bt host`, boston-bt=5): the host loop (package/BostonBtHost.cpp), H4
+# packet boundaries (BostonBtH4.c) and QcaBluetooth's UART.SK transport compiled unchanged (drivers/QcaBluetooth src/qbt_transport.c,
+# APSL-2.0: kernel control com.apple.uart.sk.bluetooth + Skywalk kernel pipe + kern.qbt_power_on/qbt_boot/qbt_firmware).
+import os
+QCA_BT = Path(os.environ.get('UNIXNU_DEVICE', Path(__file__).resolve().parents[1])) / 'drivers/QcaBluetooth'
+bt_objs += [compile_c(SOURCE.parent / 'BostonBtH4.c', OUT / 'BostonBtH4.o', HAKIOS_C + ['-Wno-sign-conversion']),
+            compile_cxx(SOURCE.parent / 'BostonBtHost.cpp', OUT / 'BostonBtHost.o', ('-I', str(QCA_BT / 'include'))),
+            compile_c(QCA_BT / 'src/qbt_transport.c', OUT / 'QbtTransport.o', HAKIOS_C + ['-Wno-sign-conversion', '-I', str(QCA_BT / 'include')])]
 # boston: the Adreno 710 power-up (the ruan port's package/RuanGpuPower.c + AdrenoHfi.c, stages gpu 1..16 of the USB `gpu`
 # command). It embeds the GMU and SQE firmware from .cache/gpu-fw/RuanBuiltinFw.h (scripts/make-gpu-fw-header.py, vendor
 # firmware, never in git); without that header the GPU objects are left out and `gpu` answers "not built".
